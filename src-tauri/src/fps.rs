@@ -1,25 +1,25 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-struct Bridge {
-    counts: Mutex<HashMap<u32, u64>>,
-    running: AtomicBool,
-}
+const WINDOW_SECS: f64 = 1.0;
+const STALE_SECS: f64 = 1.5;
+const MAX_FPS: f64 = 1000.0;
+const MAX_SAMPLES: usize = 1024;
 
-struct Track {
+#[derive(Clone, Copy, Eq, PartialEq, Hash)]
+struct Chain {
     pid: u32,
-    count: u64,
-    at: Instant,
+    swap: u64,
 }
 
-struct Memory {
-    last_pid: u32,
-    track: Option<Track>,
-    last_fps: Option<f64>,
+struct Bridge {
+    frames: Mutex<HashMap<Chain, VecDeque<i64>>>,
+    freq: Mutex<i64>,
+    running: AtomicBool,
 }
 
 struct RefreshCache {
@@ -29,7 +29,6 @@ struct RefreshCache {
 
 pub struct Meter {
     bridge: Arc<Bridge>,
-    memory: Arc<Mutex<Memory>>,
     refresh: Mutex<RefreshCache>,
     stop: Arc<AtomicBool>,
     threads: Vec<JoinHandle<()>>,
@@ -38,39 +37,32 @@ pub struct Meter {
 impl Meter {
     pub fn start() -> Self {
         let bridge = Arc::new(Bridge {
-            counts: Mutex::new(HashMap::new()),
+            frames: Mutex::new(HashMap::new()),
+            freq: Mutex::new(0),
             running: AtomicBool::new(false),
         });
-        let memory = Arc::new(Mutex::new(Memory {
-            last_pid: 0,
-            track: None,
-            last_fps: None,
-        }));
         let stop = Arc::new(AtomicBool::new(false));
         let raw = Arc::as_ptr(&bridge) as usize;
         let held = Arc::clone(&bridge);
         let etw = thread::spawn(move || {
             let _held = held;
-            unsafe { fps_run(on_ready, on_dirty, raw as *mut c_void) };
+            unsafe { fps_run(on_ready, on_present, raw as *mut c_void) };
         });
-        let bridge_s = Arc::clone(&bridge);
-        let memory_s = Arc::clone(&memory);
         let stop_s = Arc::clone(&stop);
-        let sampler = thread::spawn(move || {
+        let flusher = thread::spawn(move || {
             while !stop_s.load(Ordering::Relaxed) {
                 thread::sleep(Duration::from_millis(200));
-                sample(&bridge_s, &memory_s);
+                unsafe { fps_flush() };
             }
         });
         Self {
             bridge,
-            memory,
             refresh: Mutex::new(RefreshCache {
                 at: Instant::now() - Duration::from_secs(60),
                 hz: None,
             }),
             stop,
-            threads: vec![etw, sampler],
+            threads: vec![etw, flusher],
         }
     }
 
@@ -78,7 +70,7 @@ impl Meter {
         if !self.bridge.running.load(Ordering::Acquire) {
             return None;
         }
-        self.memory.lock().ok().and_then(|memory| memory.last_fps)
+        Some(best_fps(&self.bridge))
     }
 
     pub fn refresh_hz(&self) -> Option<f64> {
@@ -102,67 +94,82 @@ impl Drop for Meter {
     }
 }
 
-fn sample(bridge: &Bridge, memory: &Mutex<Memory>) {
-    if !bridge.running.load(Ordering::Acquire) {
-        return;
+fn qpc_now() -> Option<i64> {
+    let mut now = 0i64;
+    let ok = unsafe { QueryPerformanceCounter(&mut now) };
+    (ok != 0).then_some(now)
+}
+
+fn qpc_freq() -> i64 {
+    let mut freq = 0i64;
+    if unsafe { QueryPerformanceFrequency(&mut freq) } != 0 {
+        freq
+    } else {
+        0
     }
-    let Ok(mut memory) = memory.lock() else {
-        return;
-    };
-    let Some(pid) = foreground_pid(&mut memory) else {
-        return;
-    };
-    let count = {
-        let Ok(counts) = bridge.counts.lock() else {
-            return;
-        };
-        counts.get(&pid).copied().unwrap_or(0)
-    };
-    let now = Instant::now();
-    let Some(prev) = memory.track.as_ref() else {
-        memory.track = Some(Track {
-            pid,
-            count,
-            at: now,
-        });
-        return;
-    };
-    if prev.pid != pid {
-        memory.track = Some(Track {
-            pid,
-            count,
-            at: now,
-        });
-        return;
+}
+
+fn best_fps(bridge: &Bridge) -> f64 {
+    let freq = bridge.freq.lock().ok().map(|g| *g).unwrap_or(0);
+    if freq <= 0 {
+        return 0.0;
     }
-    let dt = now.duration_since(prev.at).as_secs_f64();
-    let delta = count.saturating_sub(prev.count);
-    // 实时 ETW 要等缓冲区刷出才看得到帧。空档不是 0 帧，窗口继续开着。
-    if delta == 0 {
-        if dt < 1.5 {
-            return;
+    let Some(now) = qpc_now() else {
+        return 0.0;
+    };
+    let Ok(mut frames) = bridge.frames.lock() else {
+        return 0.0;
+    };
+    let window = (WINDOW_SECS * freq as f64) as i64;
+    let stale = (STALE_SECS * freq as f64) as i64;
+    let mut by_pid: HashMap<u32, f64> = HashMap::new();
+    frames.retain(|chain, times| {
+        while times.front().is_some_and(|t| now - *t > stale + window) {
+            times.pop_front();
         }
-        memory.track = Some(Track {
-            pid,
-            count,
-            at: now,
-        });
-        memory.last_fps = Some(0.0);
-        return;
-    }
-    if dt < 0.45 {
-        return;
-    }
-    memory.track = Some(Track {
-        pid,
-        count,
-        at: now,
+        if times.is_empty() {
+            return false;
+        }
+        let fps = fps_of(times, now, freq, window, stale);
+        if fps > 0.0 {
+            let entry = by_pid.entry(chain.pid).or_insert(0.0);
+            if fps > *entry {
+                *entry = fps;
+            }
+        }
+        true
     });
-    let fps = delta as f64 / dt;
-    if fps > 1000.0 {
-        return;
+    by_pid
+        .into_values()
+        .filter(|fps| *fps > 0.0 && *fps <= MAX_FPS)
+        .fold(0.0_f64, f64::max)
+}
+
+fn fps_of(times: &VecDeque<i64>, now: i64, freq: i64, window: i64, stale: i64) -> f64 {
+    let Some(&newest) = times.back() else {
+        return 0.0;
+    };
+    if now - newest > stale {
+        return 0.0;
     }
-    memory.last_fps = Some(fps);
+    let cutoff = newest - window;
+    let mut oldest = newest;
+    let mut count = 0u32;
+    for &t in times.iter().rev() {
+        if t < cutoff {
+            break;
+        }
+        oldest = t;
+        count += 1;
+    }
+    if count < 2 {
+        return 0.0;
+    }
+    let elapsed = (newest - oldest) as f64 / freq as f64;
+    if elapsed <= 0.0 {
+        return 0.0;
+    }
+    (count - 1) as f64 / elapsed
 }
 
 extern "C" fn on_ready(user: *mut c_void) {
@@ -170,35 +177,28 @@ extern "C" fn on_ready(user: *mut c_void) {
         return;
     }
     let bridge = unsafe { &*(user as *const Bridge) };
+    if let Ok(mut freq) = bridge.freq.lock() {
+        *freq = qpc_freq();
+    }
     bridge.running.store(true, Ordering::Release);
 }
 
-extern "C" fn on_dirty(pid: u32, user: *mut c_void) {
-    if user.is_null() || pid == 0 {
+extern "C" fn on_present(pid: u32, swap: u64, qpc: i64, user: *mut c_void) {
+    if user.is_null() || pid == 0 || qpc <= 0 {
         return;
     }
     let bridge = unsafe { &*(user as *const Bridge) };
-    let Ok(mut counts) = bridge.counts.lock() else {
+    let Ok(mut frames) = bridge.frames.lock() else {
         return;
     };
-    *counts.entry(pid).or_insert(0) += 1;
-}
-
-fn foreground_pid(memory: &mut Memory) -> Option<u32> {
-    let hwnd = unsafe { GetForegroundWindow() };
-    if hwnd == 0 {
-        return None;
+    let times = frames.entry(Chain { pid, swap }).or_default();
+    if times.back().is_some_and(|last| qpc < *last) {
+        times.clear();
     }
-    let mut pid = 0u32;
-    unsafe { GetWindowThreadProcessId(hwnd, &mut pid) };
-    if pid == 0 {
-        return None;
+    times.push_back(qpc);
+    if times.len() > MAX_SAMPLES {
+        times.pop_front();
     }
-    if unsafe { fps_is_self_tree(pid) } != 0 {
-        return (memory.last_pid != 0).then_some(memory.last_pid);
-    }
-    memory.last_pid = pid;
-    Some(pid)
 }
 
 fn read_refresh() -> Option<f64> {
@@ -217,10 +217,10 @@ fn read_refresh() -> Option<f64> {
     (30.0..=1000.0).contains(&hz).then_some(hz)
 }
 
-#[link(name = "user32")]
+#[link(name = "kernel32")]
 extern "system" {
-    fn GetForegroundWindow() -> isize;
-    fn GetWindowThreadProcessId(hwnd: isize, pid: *mut u32) -> u32;
+    fn QueryPerformanceCounter(value: *mut i64) -> i32;
+    fn QueryPerformanceFrequency(value: *mut i64) -> i32;
 }
 
 #[link(name = "dwmapi")]
@@ -231,9 +231,9 @@ extern "system" {
 extern "C" {
     fn fps_run(
         on_ready: extern "C" fn(*mut c_void),
-        on_dirty: extern "C" fn(u32, *mut c_void),
+        on_present: extern "C" fn(u32, u64, i64, *mut c_void),
         user: *mut c_void,
     ) -> i32;
     fn fps_stop();
-    fn fps_is_self_tree(pid: u32) -> i32;
+    fn fps_flush();
 }
