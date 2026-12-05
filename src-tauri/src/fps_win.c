@@ -35,6 +35,7 @@
 #define DXGKRNL_OPCODE_START 1
 #define DXGKRNL_KEYWORD_PRESENT 0x0000040000000000ULL
 #define UM_TTL_QPC_SECS 2
+#define UM_CACHE 128
 #define NAME_CACHE 256
 
 static const GUID DXGI_GUID = {
@@ -44,8 +45,7 @@ static const GUID D3D9_GUID = {
 static const GUID DXGKRNL_GUID = {
     0x802EC45A, 0x1E99, 0x4B83, {0x99, 0x20, 0x87, 0xC9, 0x82, 0x77, 0xBA, 0x9D}};
 
-
-static TRACEHANDLE g_session;
+static volatile LONG64 g_session;
 static volatile LONG g_stopping;
 static void (*g_ready)(void *);
 static void (*g_present)(uint32_t, uint64_t, int64_t, void *);
@@ -62,13 +62,46 @@ struct NameSlot {
     int ignored;
 };
 
-static struct UmSlot g_um[128];
+typedef struct {
+    LONG ExitStatus;
+    void *PebBaseAddress;
+    ULONG_PTR AffinityMask;
+    LONG BasePriority;
+    ULONG_PTR UniqueProcessId;
+    ULONG_PTR InheritedFromUniqueProcessId;
+} PBI_MIN;
+
+typedef LONG(NTAPI *NtQueryInfoProcFn)(HANDLE, ULONG, PVOID, ULONG, PULONG);
+
+static struct UmSlot g_um[UM_CACHE];
 static struct NameSlot g_names[NAME_CACHE];
 
 int fps_is_self_tree(uint32_t pid);
 
+static inline uint32_t pid_hash(uint32_t pid) {
+    /* Windows PIDs are always multiples of 4; shift right before hashing so all buckets are used. */
+    return (pid >> 2) * 2654435761u;
+}
+
 static int guid_eq(const GUID *a, const GUID *b) {
     return memcmp(a, b, sizeof(GUID)) == 0;
+}
+
+static NtQueryInfoProcFn get_nt_query_info(void) {
+    static NtQueryInfoProcFn fn = NULL;
+    static volatile LONG init = 0;
+    if (InterlockedCompareExchange(&init, 1, 0) == 0) {
+        HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+        if (ntdll) {
+            fn = (NtQueryInfoProcFn)GetProcAddress(ntdll, "NtQueryInformationProcess");
+        }
+        InterlockedExchange(&init, 2);
+    } else {
+        while (InterlockedCompareExchange(&init, 2, 2) != 2) {
+            YieldProcessor();
+        }
+    }
+    return fn;
 }
 
 static void enable_debug_privilege(void) {
@@ -91,13 +124,13 @@ static void enable_debug_privilege(void) {
 }
 
 static void mark_usermode(uint32_t pid, int64_t qpc) {
-    struct UmSlot *slot = &g_um[pid % (sizeof(g_um) / sizeof(g_um[0]))];
+    struct UmSlot *slot = &g_um[pid_hash(pid) & (UM_CACHE - 1)];
     slot->pid = pid;
     slot->qpc = qpc;
 }
 
 static int recently_usermode(uint32_t pid, int64_t qpc) {
-    struct UmSlot *slot = &g_um[pid % (sizeof(g_um) / sizeof(g_um[0]))];
+    struct UmSlot *slot = &g_um[pid_hash(pid) & (UM_CACHE - 1)];
     if (slot->pid != pid || g_freq <= 0) {
         return 0;
     }
@@ -122,7 +155,7 @@ static int skip_pid(uint32_t pid) {
     const WCHAR *base;
     int i;
     int ignored = 0;
-    struct NameSlot *slot = &g_names[pid % NAME_CACHE];
+    struct NameSlot *slot = &g_names[pid_hash(pid) & (NAME_CACHE - 1)];
 
     if (pid == 0 || pid == 0xFFFFFFFFu) {
         return 1;
@@ -169,11 +202,13 @@ static void on_dxgi_start(PEVENT_RECORD rec) {
     uint32_t pid = rec->EventHeader.ProcessId;
 
     if (len >= 12) {
-        swap = *(const uint64_t *)data;
-        flags = *(const uint32_t *)(data + 8);
+        memcpy(&swap, data, sizeof(uint64_t));
+        memcpy(&flags, data + 8, sizeof(uint32_t));
     } else if (len >= 8) {
-        swap = *(const uint32_t *)data;
-        flags = *(const uint32_t *)(data + 4);
+        uint32_t swap32 = 0;
+        memcpy(&swap32, data, sizeof(uint32_t));
+        memcpy(&flags, data + 4, sizeof(uint32_t));
+        swap = swap32;
     }
     if (flags & DXGI_PRESENT_TEST) {
         return;
@@ -205,9 +240,11 @@ static void WINAPI on_event(PEVENT_RECORD rec) {
         USHORT len = rec->UserDataLength;
         uint64_t swap = 0;
         if (len >= 8) {
-            swap = *(const uint64_t *)data;
+            memcpy(&swap, data, sizeof(uint64_t));
         } else if (len >= 4) {
-            swap = *(const uint32_t *)data;
+            uint32_t swap32 = 0;
+            memcpy(&swap32, data, sizeof(uint32_t));
+            swap = swap32;
         }
         mark_usermode(pid, qpc);
         emit_present(pid, swap, qpc);
@@ -270,36 +307,69 @@ static void fill_props(EVENT_TRACE_PROPERTIES *props, ULONG buf_size) {
              (buf_size - props->LoggerNameOffset) / sizeof(wchar_t), SESSION_NAME);
 }
 
-int fps_is_self_tree(uint32_t pid) {
-    DWORD us = GetCurrentProcessId();
-    DWORD pids[512];
-    DWORD parents[512];
+static int parent_pid_direct(NtQueryInfoProcFn query_fn, DWORD pid, DWORD *out_parent) {
+    HANDLE proc;
+    PBI_MIN pbi;
+    ULONG ret_len = 0;
+    LONG status;
+
+    proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!proc) {
+        return 0;
+    }
+    ZeroMemory(&pbi, sizeof(pbi));
+    status = query_fn(proc, 0, &pbi, sizeof(pbi), &ret_len);
+    CloseHandle(proc);
+    if (status < 0) {
+        return 0;
+    }
+    *out_parent = (DWORD)pbi.InheritedFromUniqueProcessId;
+    return 1;
+}
+
+static int is_self_tree_snapshot(DWORD us, DWORD pid) {
+    DWORD *pids = NULL;
+    DWORD *parents = NULL;
+    size_t cap = 512;
+    size_t n = 0;
     PROCESSENTRY32W pe;
     HANDLE snap;
     DWORD cur;
-    int n = 0;
-    int i;
+    size_t i;
     int step;
-
-    if (pid == 0) {
-        return 0;
-    }
-    if (pid == us) {
-        return 1;
-    }
+    int result = 0;
 
     snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
     if (snap == INVALID_HANDLE_VALUE) {
         return 0;
     }
+    pids = (DWORD *)malloc(cap * sizeof(DWORD));
+    parents = (DWORD *)malloc(cap * sizeof(DWORD));
+    if (!pids || !parents) {
+        free(pids);
+        free(parents);
+        CloseHandle(snap);
+        return 0;
+    }
     pe.dwSize = sizeof(pe);
     if (Process32FirstW(snap, &pe)) {
         do {
-            if (n < 512) {
-                pids[n] = pe.th32ProcessID;
-                parents[n] = pe.th32ParentProcessID;
-                n++;
+            if (n == cap) {
+                size_t next_cap = cap * 2;
+                DWORD *next_pids = (DWORD *)realloc(pids, next_cap * sizeof(DWORD));
+                DWORD *next_parents = (DWORD *)realloc(parents, next_cap * sizeof(DWORD));
+                if (!next_pids || !next_parents) {
+                    if (next_pids) pids = next_pids;
+                    if (next_parents) parents = next_parents;
+                    break;
+                }
+                pids = next_pids;
+                parents = next_parents;
+                cap = next_cap;
             }
+            pids[n] = pe.th32ProcessID;
+            parents[n] = pe.th32ParentProcessID;
+            n++;
         } while (Process32NextW(snap, &pe));
     }
     CloseHandle(snap);
@@ -316,53 +386,83 @@ int fps_is_self_tree(uint32_t pid) {
             }
         }
         if (!found || parent == 0 || parent == cur) {
-            return 0;
+            break;
         }
         if (parent == us) {
-            return 1;
+            result = 1;
+            break;
         }
         cur = parent;
     }
-    return 0;
+    free(pids);
+    free(parents);
+    return result;
+}
+
+int fps_is_self_tree(uint32_t pid) {
+    DWORD us = GetCurrentProcessId();
+    NtQueryInfoProcFn query_fn;
+    DWORD cur;
+    int step;
+
+    if (pid == 0) {
+        return 0;
+    }
+    if (pid == us) {
+        return 1;
+    }
+
+    query_fn = get_nt_query_info();
+    if (query_fn) {
+        cur = pid;
+        for (step = 0; step < 10; step++) {
+            DWORD parent = 0;
+            if (!parent_pid_direct(query_fn, cur, &parent)) {
+                /* Protected/inaccessible processes cannot be our own child tree. */
+                return 0;
+            }
+            if (parent == 0 || parent == cur) {
+                return 0;
+            }
+            if (parent == us) {
+                return 1;
+            }
+            cur = parent;
+        }
+        return 0;
+    }
+
+    return is_self_tree_snapshot(us, pid);
 }
 
 void fps_stop(void) {
-    ULONG buf_size = sizeof(EVENT_TRACE_PROPERTIES) + 512;
-    EVENT_TRACE_PROPERTIES *props;
+    BYTE raw[sizeof(EVENT_TRACE_PROPERTIES) + 512];
+    EVENT_TRACE_PROPERTIES *props = (EVENT_TRACE_PROPERTIES *)raw;
     TRACEHANDLE session;
 
     InterlockedExchange(&g_stopping, 1);
-    session = g_session;
+    session = (TRACEHANDLE)InterlockedExchange64(&g_session, 0);
     if (!session) {
         return;
     }
-    props = (EVENT_TRACE_PROPERTIES *)calloc(1, buf_size);
-    if (!props) {
-        return;
-    }
-    props->Wnode.BufferSize = buf_size;
+    ZeroMemory(raw, sizeof(raw));
+    props->Wnode.BufferSize = sizeof(raw);
     props->LoggerNameOffset = sizeof(EVENT_TRACE_PROPERTIES);
     ControlTraceW(session, SESSION_NAME, props, EVENT_TRACE_CONTROL_STOP);
-    g_session = 0;
-    free(props);
 }
 
 void fps_flush(void) {
-    ULONG buf_size = sizeof(EVENT_TRACE_PROPERTIES) + 512;
-    EVENT_TRACE_PROPERTIES *props;
-    TRACEHANDLE session = g_session;
+    BYTE raw[sizeof(EVENT_TRACE_PROPERTIES) + 512];
+    EVENT_TRACE_PROPERTIES *props = (EVENT_TRACE_PROPERTIES *)raw;
+    TRACEHANDLE session = (TRACEHANDLE)InterlockedCompareExchange64(&g_session, 0, 0);
 
-    if (!session || g_stopping) {
+    if (!session || InterlockedCompareExchange(&g_stopping, 0, 0)) {
         return;
     }
-    props = (EVENT_TRACE_PROPERTIES *)calloc(1, buf_size);
-    if (!props) {
-        return;
-    }
-    props->Wnode.BufferSize = buf_size;
+    ZeroMemory(raw, sizeof(raw));
+    props->Wnode.BufferSize = sizeof(raw);
     props->LoggerNameOffset = sizeof(EVENT_TRACE_PROPERTIES);
     ControlTraceW(session, SESSION_NAME, props, EVENT_TRACE_CONTROL_FLUSH);
-    free(props);
 }
 
 int fps_run(void (*on_ready)(void *), void (*on_present)(uint32_t, uint64_t, int64_t, void *),
@@ -379,6 +479,8 @@ int fps_run(void (*on_ready)(void *), void (*on_present)(uint32_t, uint64_t, int
     static const USHORT kDxgiIds[] = {DXGI_PRESENT_START, DXGI_MPO_PRESENT_START};
     static const USHORT kD3d9Ids[] = {D3D9_PRESENT_START};
 
+    ZeroMemory(g_um, sizeof(g_um));
+    ZeroMemory(g_names, sizeof(g_names));
     g_ready = on_ready;
     g_present = on_present;
     g_user = user;
@@ -396,7 +498,7 @@ int fps_run(void (*on_ready)(void *), void (*on_present)(uint32_t, uint64_t, int
     ControlTraceW(0, SESSION_NAME, props, EVENT_TRACE_CONTROL_STOP);
     fill_props(props, buf_size);
 
-    if (g_stopping) {
+    if (InterlockedCompareExchange(&g_stopping, 0, 0)) {
         free(props);
         return 1;
     }
@@ -405,8 +507,8 @@ int fps_run(void (*on_ready)(void *), void (*on_present)(uint32_t, uint64_t, int
         free(props);
         return 1;
     }
-    g_session = session;
-    if (g_stopping) {
+    InterlockedExchange64(&g_session, (LONG64)session);
+    if (InterlockedCompareExchange(&g_stopping, 0, 0)) {
         fps_stop();
         free(props);
         return 1;
@@ -440,7 +542,7 @@ int fps_run(void (*on_ready)(void *), void (*on_present)(uint32_t, uint64_t, int
         free(props);
         return 1;
     }
-    if (!g_stopping) {
+    if (!InterlockedCompareExchange(&g_stopping, 0, 0)) {
         ProcessTrace(&trace, 1, NULL, NULL);
         rc = 0;
     }

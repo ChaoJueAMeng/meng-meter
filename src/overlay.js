@@ -102,7 +102,7 @@ async function boot() {
 
   await listen("overlay-stats", (event) => paint(event.payload));
   try {
-    paint(await invoke("get_stats"));
+    paint(await invoke("get_overlay_stats"));
   } catch (err) {
     console.error(err);
   }

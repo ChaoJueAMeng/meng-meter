@@ -120,12 +120,31 @@ async function boot() {
   const { invoke } = api().core;
   const { listen } = api().event;
 
+  let pollTimer = 0;
+  let floatingEventSeen = false;
+  function setPolling(active) {
+    if (active) {
+      if (pollTimer) return;
+      pollStats(invoke);
+      pollTimer = setInterval(() => pollStats(invoke), 1000);
+    } else if (pollTimer) {
+      clearInterval(pollTimer);
+      pollTimer = 0;
+    }
+  }
+
   await listen("mode", (event) => setMode(event.payload));
   await listen("fps-display", (event) => setFpsDisplay(Boolean(event.payload)));
+  await listen("floating-visible", (event) => {
+    floatingEventSeen = true;
+    setPolling(Boolean(event.payload));
+  });
+  let floatingVisible = true;
   try {
     setMode(await invoke("get_mode"));
     const settings = await invoke("get_settings");
     setFpsDisplay(settings.showFps !== false);
+    floatingVisible = settings.floating !== false;
   } catch (err) {
     console.error(err);
   }
@@ -138,16 +157,15 @@ async function boot() {
 
   document.addEventListener("mouseenter", () => invoke("set_hover", { hover: true }));
   document.addEventListener("mouseleave", () => invoke("set_hover", { hover: false }));
-  window.addEventListener("mouseenter", () => invoke("set_hover", { hover: true }));
-  window.addEventListener("mouseleave", () => invoke("set_hover", { hover: false }));
 
   document.addEventListener("contextmenu", (event) => {
     event.preventDefault();
     invoke("open_ball_menu").catch((err) => console.error(err));
   });
 
-  await pollStats(invoke);
-  setInterval(() => pollStats(invoke), 1000);
+  if (!floatingEventSeen) {
+    setPolling(floatingVisible);
+  }
 }
 
 boot();

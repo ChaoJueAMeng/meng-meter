@@ -24,13 +24,21 @@ pub fn set_prefer(id: String) {
     platform::set_prefer(id);
 }
 
+pub fn set_active(active: bool) {
+    platform::set_active(active);
+}
+
+pub fn sample_now() -> Option<f64> {
+    platform::sample_now()
+}
+
 #[cfg(windows)]
 mod platform {
     use super::GpuInfo;
     use std::collections::HashMap;
     use std::ffi::c_void;
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::{Mutex, Once, OnceLock};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::{Condvar, Mutex, Once, OnceLock};
     use std::thread;
     use std::time::{Duration, Instant};
 
@@ -43,10 +51,33 @@ mod platform {
     const ADL_EDGE: usize = 8;
     const ADL_HOTSPOT: usize = 27;
     const ADL_GFX: usize = 28;
+    const ADAPTER_TTL: Duration = Duration::from_secs(30);
+    const POLL_INTERVAL: Duration = Duration::from_secs(1);
+    const SAMPLE_TTL: Duration = Duration::from_millis(900);
 
     static CACHE: Mutex<Vec<GpuSample>> = Mutex::new(Vec::new());
     static PREFER: Mutex<String> = Mutex::new(String::new());
     static READY: AtomicBool = AtomicBool::new(false);
+    static ACTIVE: AtomicBool = AtomicBool::new(false);
+    static SELECTED_BITS: AtomicU64 = AtomicU64::new(f64::NAN.to_bits());
+    static SESSION: OnceLock<Mutex<Session>> = OnceLock::new();
+    static WAKE: OnceLock<Wake> = OnceLock::new();
+
+    struct Wake {
+        lock: Mutex<()>,
+        cv: Condvar,
+    }
+
+    fn wake() -> &'static Wake {
+        WAKE.get_or_init(|| Wake {
+            lock: Mutex::new(()),
+            cv: Condvar::new(),
+        })
+    }
+
+    fn session() -> &'static Mutex<Session> {
+        SESSION.get_or_init(|| Mutex::new(Session::default()))
+    }
 
     struct GpuSample {
         id: String,
@@ -56,32 +87,99 @@ mod platform {
         celsius: Option<f64>,
     }
 
+    fn rounded(v: Option<f64>) -> Option<i64> {
+        v.filter(|x| x.is_finite()).map(|x| x.round() as i64)
+    }
+
+    fn update_selected_cache(gpus: &[GpuSample]) -> Option<f64> {
+        let id = PREFER
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        let next = pick(gpus, &id)
+            .and_then(|gpu| gpu.celsius)
+            .filter(|v| v.is_finite());
+        let prev = selected_celsius();
+        SELECTED_BITS.store(next.unwrap_or(f64::NAN).to_bits(), Ordering::Release);
+        if rounded(next) != rounded(prev) {
+            crate::taskbar::notify();
+        }
+        next
+    }
+
     pub fn spawn() {
         static ONCE: Once = Once::new();
         ONCE.call_once(|| {
             thread::Builder::new()
                 .name("meng-gpu".into())
                 .spawn(|| {
-                    let mut session = Session::default();
-                    loop {
-                        let gpus = session.sample();
+                    // Initial adapter discovery (no NVML/ADL temp wake if inactive)
+                    {
+                        let mut sess = session()
+                            .lock()
+                            .unwrap_or_else(|err| err.into_inner());
+                        let gpus = if ACTIVE.load(Ordering::Acquire) {
+                            sess.sample(false)
+                        } else {
+                            sess.list_only(true)
+                        };
+                        update_selected_cache(&gpus);
                         if let Ok(mut cache) = CACHE.lock() {
                             *cache = gpus;
                         }
-                        READY.store(true, Ordering::SeqCst);
-                        thread::sleep(Duration::from_secs(1));
+                        READY.store(true, Ordering::Release);
+                    }
+
+                    let w = wake();
+                    loop {
+                        if !ACTIVE.load(Ordering::Acquire) {
+                            let Ok(guard) = w.lock.lock() else {
+                                thread::sleep(POLL_INTERVAL);
+                                continue;
+                            };
+                            let _guard = w
+                                .cv
+                                .wait_while(guard, |_| !ACTIVE.load(Ordering::Acquire));
+                            continue;
+                        }
+                        let _ = refresh_temps(SAMPLE_TTL);
+                        let Ok(guard) = w.lock.lock() else {
+                            thread::sleep(POLL_INTERVAL);
+                            continue;
+                        };
+                        let _ = w.cv.wait_timeout(guard, POLL_INTERVAL);
                     }
                 })
                 .ok();
         });
     }
 
+    pub fn set_active(active: bool) {
+        let prev = ACTIVE.swap(active, Ordering::SeqCst);
+        if active != prev {
+            if let Ok(_guard) = wake().lock.lock() {
+                wake().cv.notify_all();
+            }
+        }
+    }
+
     pub fn list() -> Vec<GpuInfo> {
         for _ in 0..40 {
-            if READY.load(Ordering::SeqCst) {
+            if READY.load(Ordering::Acquire) {
                 break;
             }
             thread::sleep(Duration::from_millis(25));
+        }
+        if !ACTIVE.load(Ordering::Acquire) {
+            let mut sess = session()
+                .lock()
+                .unwrap_or_else(|err| err.into_inner());
+            if sess.adapters_stale() {
+                let gpus = sess.list_only(true);
+                if let Ok(mut cache) = CACHE.lock() {
+                    *cache = gpus;
+                }
+            }
         }
         CACHE
             .lock()
@@ -97,16 +195,43 @@ mod platform {
             .unwrap_or_default()
     }
 
+    /// Fast, lock-free read of the selected GPU's latest cached temperature.
     pub fn selected_celsius() -> Option<f64> {
-        let id = PREFER.lock().ok()?.clone();
-        let gpus = CACHE.lock().ok()?;
-        pick(&gpus, &id).and_then(|gpu| gpu.celsius)
+        let val = f64::from_bits(SELECTED_BITS.load(Ordering::Acquire));
+        val.is_finite().then_some(val)
+    }
+
+    /// Returns fresh cached temperature, or samples on demand (for periodic journal logging).
+    pub fn sample_now() -> Option<f64> {
+        refresh_temps(SAMPLE_TTL)
     }
 
     pub fn set_prefer(id: String) {
         if let Ok(mut prefer) = PREFER.lock() {
+            if *prefer == id {
+                return;
+            }
             *prefer = id;
         }
+        if let Ok(gpus) = CACHE.lock() {
+            update_selected_cache(&gpus);
+        }
+    }
+
+    fn refresh_temps(ttl: Duration) -> Option<f64> {
+        let mut sess = session()
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        if sess.sampled_at.is_some_and(|at| at.elapsed() < ttl) {
+            return selected_celsius();
+        }
+        let gpus = sess.sample(false);
+        let selected = update_selected_cache(&gpus);
+        if let Ok(mut cache) = CACHE.lock() {
+            *cache = gpus;
+        }
+        READY.store(true, Ordering::Release);
+        selected
     }
 
     fn pick<'a>(gpus: &'a [GpuSample], id: &str) -> Option<&'a GpuSample> {
@@ -121,43 +246,84 @@ mod platform {
             .or_else(|| gpus.first())
     }
 
+    #[derive(Default)]
     struct Session {
+        adapters: Vec<Adapter>,
+        adapters_at: Option<Instant>,
+        sampled_at: Option<Instant>,
         nv: Option<Nvml>,
+        nv_devices: Vec<(*mut c_void, (u32, u32, u32))>,
         nv_retry: Option<Instant>,
         adl: Option<Adl>,
+        adl_adapters: Vec<(i32, (u32, u32, u32))>,
         adl_retry: Option<Instant>,
     }
 
-    impl Default for Session {
-        fn default() -> Self {
-            Self {
-                nv: None,
-                nv_retry: None,
-                adl: None,
-                adl_retry: None,
-            }
-        }
-    }
+    // SAFETY: Session is only ever accessed while holding its Mutex; raw NVML/ADL
+    // handles are opaque C pointers safe to use from any thread sequentially.
+    unsafe impl Send for Session {}
 
     impl Session {
-        fn sample(&mut self) -> Vec<GpuSample> {
-            let adapters = enumerate_adapters();
+        fn adapters_stale(&self) -> bool {
+            self.adapters_at
+                .map(|at| at.elapsed() >= ADAPTER_TTL)
+                .unwrap_or(true)
+        }
+
+        fn ensure_adapters(&mut self, force: bool) -> bool {
+            if !force && !self.adapters_stale() {
+                return false;
+            }
+            self.adapters = enumerate_adapters();
+            self.adapters_at = Some(Instant::now());
+            true
+        }
+
+        fn list_only(&mut self, force: bool) -> Vec<GpuSample> {
+            self.ensure_adapters(force);
+            self.adapters
+                .iter()
+                .map(|adapter| GpuSample {
+                    id: adapter.id.clone(),
+                    name: adapter.name.clone(),
+                    discrete: adapter.discrete,
+                    dedicated: adapter.dedicated,
+                    celsius: None,
+                })
+                .collect()
+        }
+
+        fn sample(&mut self, force_adapters: bool) -> Vec<GpuSample> {
+            let refreshed = self.ensure_adapters(force_adapters);
+            let has_nvidia = self.adapters.iter().any(|a| a.vendor_id == NVIDIA);
+            let has_amd = self.adapters.iter().any(|a| a.vendor_id == AMD);
             let mut temps = HashMap::new();
-            self.ensure_nv();
-            self.ensure_adl();
-            if let Some(nv) = &self.nv {
-                read_nv(nv, &mut temps);
+            if has_nvidia {
+                let opened = self.ensure_nv();
+                if let Some(nv) = &self.nv {
+                    if refreshed || opened || self.nv_devices.is_empty() {
+                        self.nv_devices = discover_nv_devices(nv);
+                    }
+                    read_nv_cached(nv, &self.nv_devices, &mut temps);
+                }
             }
-            if let Some(adl) = &self.adl {
-                read_adl(adl, &mut temps);
+            if has_amd {
+                let opened = self.ensure_adl();
+                if let Some(adl) = &self.adl {
+                    if refreshed || opened || self.adl_adapters.is_empty() {
+                        self.adl_adapters = discover_adl_adapters(adl);
+                    }
+                    read_adl_cached(adl, &self.adl_adapters, &mut temps);
+                }
             }
-            adapters
-                .into_iter()
+            self.sampled_at = Some(Instant::now());
+            self.adapters
+                .iter()
                 .map(|adapter| {
                     let celsius = adapter.pci.and_then(|key| temps.get(&key).copied());
                     GpuSample {
-                        id: adapter.id,
-                        name: adapter.name,
+                        id: adapter.id.clone(),
+                        name: adapter.name.clone(),
                         discrete: adapter.discrete,
                         dedicated: adapter.dedicated,
                         celsius,
@@ -166,35 +332,47 @@ mod platform {
                 .collect()
         }
 
-        fn ensure_nv(&mut self) {
+        fn ensure_nv(&mut self) -> bool {
             if self.nv.is_some() {
-                return;
+                return false;
             }
             if self
                 .nv_retry
                 .is_some_and(|at| at.elapsed() < Duration::from_secs(30))
             {
-                return;
+                return false;
             }
             match Nvml::open() {
-                Some(nv) => self.nv = Some(nv),
-                None => self.nv_retry = Some(Instant::now()),
+                Some(nv) => {
+                    self.nv = Some(nv);
+                    true
+                }
+                None => {
+                    self.nv_retry = Some(Instant::now());
+                    false
+                }
             }
         }
 
-        fn ensure_adl(&mut self) {
+        fn ensure_adl(&mut self) -> bool {
             if self.adl.is_some() {
-                return;
+                return false;
             }
             if self
                 .adl_retry
                 .is_some_and(|at| at.elapsed() < Duration::from_secs(30))
             {
-                return;
+                return false;
             }
             match Adl::open() {
-                Some(adl) => self.adl = Some(adl),
-                None => self.adl_retry = Some(Instant::now()),
+                Some(adl) => {
+                    self.adl = Some(adl);
+                    true
+                }
+                None => {
+                    self.adl_retry = Some(Instant::now());
+                    false
+                }
             }
         }
     }
@@ -202,6 +380,7 @@ mod platform {
     struct Adapter {
         id: String,
         name: String,
+        vendor_id: u32,
         discrete: bool,
         dedicated: u64,
         pci: Option<(u32, u32, u32)>,
@@ -247,6 +426,7 @@ mod platform {
                 list.push(Adapter {
                     id,
                     name,
+                    vendor_id: desc.vendor_id,
                     discrete: is_discrete(desc.vendor_id, dedicated),
                     dedicated,
                     pci,
@@ -433,11 +613,12 @@ mod platform {
         None
     }
 
-    fn read_nv(nv: &Nvml, temps: &mut HashMap<(u32, u32, u32), f64>) {
+    fn discover_nv_devices(nv: &Nvml) -> Vec<(*mut c_void, (u32, u32, u32))> {
+        let mut out = Vec::new();
         unsafe {
             let mut count = 0u32;
             if (nv.count)(&mut count) != 0 {
-                return;
+                return out;
             }
             for index in 0..count.min(16) {
                 let mut device = std::ptr::null_mut();
@@ -453,6 +634,19 @@ mod platform {
                 else {
                     continue;
                 };
+                out.push((device, key));
+            }
+        }
+        out
+    }
+
+    fn read_nv_cached(
+        nv: &Nvml,
+        devices: &[(*mut c_void, (u32, u32, u32))],
+        temps: &mut HashMap<(u32, u32, u32), f64>,
+    ) {
+        unsafe {
+            for &(device, key) in devices {
                 let mut temp = 0u32;
                 if (nv.temp)(device, 0, &mut temp) != 0 {
                     continue;
@@ -552,11 +746,13 @@ mod platform {
         HeapAlloc(GetProcessHeap(), 0, size as usize)
     }
 
-    fn read_adl(adl: &Adl, temps: &mut HashMap<(u32, u32, u32), f64>) {
+    fn discover_adl_adapters(adl: &Adl) -> Vec<(i32, (u32, u32, u32))> {
+        let mut out = Vec::new();
+        let mut seen = HashMap::new();
         unsafe {
             let mut count = 0i32;
             if (adl.num)(adl.ctx, &mut count) != 0 || count <= 0 {
-                return;
+                return out;
             }
             let count = count.min(64) as usize;
             let mut infos = Vec::with_capacity(count);
@@ -565,7 +761,7 @@ mod platform {
             }
             let bytes = (std::mem::size_of::<AdapterInfo>() * count) as i32;
             if (adl.info)(adl.ctx, infos.as_mut_ptr(), bytes) != 0 {
-                return;
+                return out;
             }
             for info in &infos {
                 if !amd_vendor(info.vendor) {
@@ -574,12 +770,26 @@ mod platform {
                 let Some(key) = pci_key(info.bus, info.device, info.function) else {
                     continue;
                 };
-                if temps.contains_key(&key) {
+                if seen.insert(key, ()).is_some() {
                     continue;
                 }
-                if let Some(celsius) = adl_temp(adl, info.adapter_index) {
-                    temps.insert(key, celsius);
-                }
+                out.push((info.adapter_index, key));
+            }
+        }
+        out
+    }
+
+    fn read_adl_cached(
+        adl: &Adl,
+        adapters: &[(i32, (u32, u32, u32))],
+        temps: &mut HashMap<(u32, u32, u32), f64>,
+    ) {
+        for &(adapter_index, key) in adapters {
+            if temps.contains_key(&key) {
+                continue;
+            }
+            if let Some(celsius) = adl_temp(adl, adapter_index) {
+                temps.insert(key, celsius);
             }
         }
     }
@@ -863,4 +1073,10 @@ mod platform {
     }
 
     pub fn set_prefer(_id: String) {}
+
+    pub fn set_active(_active: bool) {}
+
+    pub fn sample_now() -> Option<f64> {
+        None
+    }
 }

@@ -9,6 +9,16 @@ pub fn set_sources(cpu: bool, gpu: bool) {
     }
 }
 
+pub fn notify() {
+    #[cfg(windows)]
+    platform::notify();
+}
+
+pub fn shutdown() {
+    #[cfg(windows)]
+    platform::shutdown();
+}
+
 pub fn spawn(_app: AppHandle) {
     #[cfg(windows)]
     platform::spawn();
@@ -16,6 +26,7 @@ pub fn spawn(_app: AppHandle) {
 
 #[cfg(windows)]
 mod platform {
+    use std::cell::Cell;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::OnceLock;
     use std::thread;
@@ -23,13 +34,29 @@ mod platform {
 
     static CPU_ON: AtomicBool = AtomicBool::new(false);
     static GPU_ON: AtomicBool = AtomicBool::new(false);
+    static SHUTDOWN: AtomicBool = AtomicBool::new(false);
+    static WAKE_REQUESTED: AtomicBool = AtomicBool::new(false);
     static ALLOW_HIDE: AtomicBool = AtomicBool::new(false);
+    static WAKE_EVENT: OnceLock<isize> = OnceLock::new();
+    static TASKBAR_CREATED_MSG: OnceLock<u32> = OnceLock::new();
+
+    thread_local! {
+        static NEEDS_TICK: Cell<bool> = const { Cell::new(false) };
+        static THEME_DIRTY: Cell<bool> = const { Cell::new(true) };
+        static UXTHEME_DIRTY: Cell<bool> = const { Cell::new(false) };
+        static FOLLOWUP_AT: Cell<Option<Instant>> = const { Cell::new(None) };
+    }
 
     const CLASS_NAME: &str = "MengMeterTaskbar";
     const HOT_CELSIUS: i64 = 95;
     const COLOR_DARK: u32 = 0x0033_3333;
     const COLOR_LIGHT: u32 = 0x00FF_FFFF;
     const COLOR_HOT: u32 = 0x0033_33FF;
+    const IDLE_POLL_MS: u32 = 250;
+    const DRAG_POLL_MS: u32 = 80;
+    const FOLLOWUP_DELAY: Duration = Duration::from_millis(80);
+    const THEME_TTL: Duration = Duration::from_secs(5);
+
     const DT_CENTER: u32 = 0x0001;
     const DT_VCENTER: u32 = 0x0004;
     const DT_SINGLELINE: u32 = 0x0020;
@@ -60,23 +87,36 @@ mod platform {
     const WS_EX_TRANSPARENT: u32 = 0x0000_0020;
     const WS_EX_NOACTIVATE: u32 = 0x0800_0000;
     const GWL_STYLE: i32 = -16;
+    const GWL_EXSTYLE: i32 = -20;
     const GWLP_HWNDPARENT: i32 = -8;
     const WS_CAPTION: u32 = 0x00C0_0000;
     const HWND_TOPMOST: isize = -1;
     const SWP_NOSIZE: u32 = 0x0001;
     const SWP_NOMOVE: u32 = 0x0002;
+    const SWP_NOZORDER: u32 = 0x0004;
     const SWP_NOACTIVATE: u32 = 0x0010;
     const SWP_SHOWWINDOW: u32 = 0x0040;
     const SWP_HIDEWINDOW: u32 = 0x0080;
     const SWP_NOOWNERZORDER: u32 = 0x0200;
-    const SWP_NOZORDER: u32 = 0x0004;
     const GW_HWNDPREV: u32 = 3;
     const SW_HIDE: i32 = 0;
     const SW_SHOWNOACTIVATE: i32 = 8;
-    const WM_WINDOWPOSCHANGING: u32 = 0x0046;
+    const WM_SETTINGCHANGE: u32 = 0x001A;
     const WM_SHOWWINDOW: u32 = 0x0018;
+    const WM_WINDOWPOSCHANGING: u32 = 0x0046;
+    const WM_DISPLAYCHANGE: u32 = 0x007E;
     const WM_SYSCOMMAND: u32 = 0x0112;
+    const WM_DPICHANGED: u32 = 0x02E0;
+    const WM_THEMECHANGED: u32 = 0x031A;
     const SC_MINIMIZE: usize = 0xF020;
+    const PM_REMOVE: u32 = 1;
+    const QS_ALLINPUT: u32 = 0x04FF;
+    const MWMO_INPUTAVAILABLE: u32 = 0x0004;
+    const WAIT_OBJECT_0: u32 = 0;
+    const INFINITE: u32 = 0xFFFF_FFFF;
+    const EVENT_SYSTEM_FOREGROUND: u32 = 0x0003;
+    const WINEVENT_OUTOFCONTEXT: u32 = 0x0000;
+    const WINEVENT_SKIPOWNPROCESS: u32 = 0x0002;
     const DWMWA_CLOAK: u32 = 13;
     const DWMWA_CLOAKED: u32 = 14;
     const MONITOR_DEFAULTTONEAREST: u32 = 2;
@@ -85,12 +125,54 @@ mod platform {
     const REG_DWORD: u32 = 4;
     const ERROR_CLASS_ALREADY_EXISTS: u32 = 1410;
 
+    fn wake_event() -> isize {
+        *WAKE_EVENT.get_or_init(|| unsafe {
+            CreateEventW(std::ptr::null(), 0, 0, std::ptr::null())
+        })
+    }
+
+    fn taskbar_created_msg() -> u32 {
+        *TASKBAR_CREATED_MSG.get_or_init(|| unsafe {
+            let name = wide("TaskbarCreated");
+            RegisterWindowMessageW(name.as_ptr())
+        })
+    }
+
+    fn shell_tray_class() -> *const u16 {
+        static CLASS: OnceLock<Vec<u16>> = OnceLock::new();
+        CLASS.get_or_init(|| wide("Shell_TrayWnd")).as_ptr()
+    }
+
+    fn tray_notify_class() -> *const u16 {
+        static CLASS: OnceLock<Vec<u16>> = OnceLock::new();
+        CLASS.get_or_init(|| wide("TrayNotifyWnd")).as_ptr()
+    }
+
+    pub fn notify() {
+        WAKE_REQUESTED.store(true, Ordering::Release);
+        let ev = wake_event();
+        if ev != 0 {
+            unsafe {
+                SetEvent(ev);
+            }
+        }
+    }
+
     pub fn set_sources(cpu: bool, gpu: bool) {
-        CPU_ON.store(cpu, Ordering::SeqCst);
-        GPU_ON.store(gpu, Ordering::SeqCst);
+        let prev_cpu = CPU_ON.swap(cpu, Ordering::SeqCst);
+        let prev_gpu = GPU_ON.swap(gpu, Ordering::SeqCst);
+        if prev_cpu != cpu || prev_gpu != gpu {
+            notify();
+        }
+    }
+
+    pub fn shutdown() {
+        SHUTDOWN.store(true, Ordering::SeqCst);
+        notify();
     }
 
     pub fn spawn() {
+        let _ = wake_event();
         thread::Builder::new()
             .name("meng-taskbar".into())
             .spawn(run)
@@ -98,15 +180,151 @@ mod platform {
     }
 
     fn run() {
+        let _ = taskbar_created_msg();
+        let event = wake_event();
         let mut live = Live::default();
+        let mut next_tick = Instant::now();
         loop {
             drain_messages();
-            if CPU_ON.load(Ordering::SeqCst) || GPU_ON.load(Ordering::SeqCst) {
-                live.tick();
-            } else {
-                live.destroy();
+            if SHUTDOWN.load(Ordering::Acquire) {
+                break;
             }
-            thread::sleep(Duration::from_millis(120));
+            let active = CPU_ON.load(Ordering::Acquire) || GPU_ON.load(Ordering::Acquire);
+            if !active {
+                NEEDS_TICK.set(false);
+                WAKE_REQUESTED.store(false, Ordering::Release);
+                live.unhook();
+                live.destroy();
+                drain_messages();
+                if CPU_ON.load(Ordering::Acquire)
+                    || GPU_ON.load(Ordering::Acquire)
+                    || SHUTDOWN.load(Ordering::Acquire)
+                {
+                    next_tick = Instant::now();
+                    continue;
+                }
+                let _ = wait_messages(event, INFINITE);
+                next_tick = Instant::now();
+                continue;
+            }
+            live.ensure_hook();
+            let now = Instant::now();
+            let followup_due = FOLLOWUP_AT.with(|cell| match cell.get() {
+                Some(deadline) if now >= deadline => {
+                    cell.set(None);
+                    true
+                }
+                _ => false,
+            });
+            let due = now >= next_tick
+                || followup_due
+                || NEEDS_TICK.replace(false)
+                || WAKE_REQUESTED.swap(false, Ordering::AcqRel);
+            if due {
+                live.tick();
+                // Immediately service any messages that arrived during tick().
+                drain_messages();
+                if SHUTDOWN.load(Ordering::Acquire) {
+                    break;
+                }
+                let interval = if crate::wininput::left_down() {
+                    Duration::from_millis(DRAG_POLL_MS as u64)
+                } else {
+                    Duration::from_millis(IDLE_POLL_MS as u64)
+                };
+                next_tick = Instant::now() + interval;
+            }
+            if NEEDS_TICK.get() || WAKE_REQUESTED.load(Ordering::Acquire) {
+                continue;
+            }
+            let timeout = next_wait_ms(next_tick);
+            let wait = wait_messages(event, timeout);
+            if wait == WAIT_OBJECT_0 {
+                next_tick = Instant::now();
+            }
+        }
+        live.unhook();
+        live.destroy();
+    }
+
+    fn next_wait_ms(next_tick: Instant) -> u32 {
+        let now = Instant::now();
+        let mut target = next_tick;
+        FOLLOWUP_AT.with(|cell| {
+            if let Some(deadline) = cell.get() {
+                if deadline < target {
+                    target = deadline;
+                }
+            }
+        });
+        if now >= target {
+            0
+        } else {
+            let rem = target.saturating_duration_since(now).as_millis() as u32;
+            rem.clamp(1, IDLE_POLL_MS)
+        }
+    }
+
+    fn wait_messages(event: isize, timeout_ms: u32) -> u32 {
+        if timeout_ms == 0 {
+            return 0x0000_0102;
+        }
+        unsafe {
+            if event != 0 {
+                let handles = [event];
+                MsgWaitForMultipleObjectsEx(
+                    1,
+                    handles.as_ptr(),
+                    timeout_ms,
+                    QS_ALLINPUT,
+                    MWMO_INPUTAVAILABLE,
+                )
+            } else {
+                MsgWaitForMultipleObjectsEx(
+                    0,
+                    std::ptr::null(),
+                    timeout_ms,
+                    QS_ALLINPUT,
+                    MWMO_INPUTAVAILABLE,
+                )
+            }
+        }
+    }
+
+    struct FontCache {
+        temp_px: i32,
+        label_px: i32,
+        dpi: i32,
+        temp_font: isize,
+        label_font: isize,
+    }
+
+    impl Drop for FontCache {
+        fn drop(&mut self) {
+            delete_font(0, self.temp_font);
+            delete_font(0, self.label_font);
+        }
+    }
+
+    struct ThemeCache {
+        light: bool,
+        checked_at: Instant,
+    }
+
+    struct ThemeHandle {
+        hwnd: isize,
+        handle: isize,
+    }
+
+    impl Drop for ThemeHandle {
+        fn drop(&mut self) {
+            if self.handle != 0 {
+                if let Some(api) = theme_api() {
+                    unsafe {
+                        (api.close)(self.handle);
+                    }
+                }
+            }
         }
     }
 
@@ -114,11 +332,20 @@ mod platform {
     struct Live {
         hwnd: isize,
         shown: bool,
+        fg_hook: isize,
         frame: Option<Frame>,
         measured: Option<Measured>,
-        probe: Option<crate::cputemp::Probe>,
-        celsius: Option<f64>,
-        sampled: Option<Instant>,
+        fonts: Option<FontCache>,
+        dib: Option<(i32, i32, Dib)>,
+        uxtheme: Option<ThemeHandle>,
+        theme: Option<ThemeCache>,
+    }
+
+    impl Drop for Live {
+        fn drop(&mut self) {
+            self.unhook();
+            self.destroy();
+        }
     }
 
     #[derive(Clone, PartialEq, Eq)]
@@ -158,20 +385,42 @@ mod platform {
     }
 
     impl Live {
+        fn ensure_hook(&mut self) {
+            if self.fg_hook != 0 {
+                return;
+            }
+            unsafe {
+                self.fg_hook = SetWinEventHook(
+                    EVENT_SYSTEM_FOREGROUND,
+                    EVENT_SYSTEM_FOREGROUND,
+                    0,
+                    win_event_proc,
+                    0,
+                    0,
+                    WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+                );
+            }
+        }
+
+        fn unhook(&mut self) {
+            if self.fg_hook != 0 {
+                unsafe {
+                    UnhookWinEvent(self.fg_hook);
+                }
+                self.fg_hook = 0;
+            }
+            FOLLOWUP_AT.with(|cell| cell.set(None));
+        }
+
         fn tick(&mut self) {
             self.forget_dead_window();
             let Some(spot) = measure() else {
                 self.hide();
                 return;
             };
-            if CPU_ON.load(Ordering::SeqCst) {
-                self.sample_if_due();
-            }
-            let light = system_uses_light_theme().unwrap_or_else(|| {
-                background_is_light(spot.tray_left.saturating_add(8), spot.y, spot.h)
-            });
-            let mut cols = Vec::new();
-            if GPU_ON.load(Ordering::SeqCst) {
+            let light = self.is_light_theme(&spot);
+            let mut cols = Vec::with_capacity(2);
+            if GPU_ON.load(Ordering::Acquire) {
                 let shown = rounded_celsius(crate::gpu::selected_celsius());
                 cols.push(Col {
                     text: temp_text(shown),
@@ -179,8 +428,8 @@ mod platform {
                     color: text_color(shown, light),
                 });
             }
-            if CPU_ON.load(Ordering::SeqCst) {
-                let shown = rounded_celsius(self.celsius);
+            if CPU_ON.load(Ordering::Acquire) {
+                let shown = rounded_celsius(crate::cputemp::celsius());
                 cols.push(Col {
                     text: temp_text(shown),
                     label: "CPU温度".to_string(),
@@ -204,7 +453,7 @@ mod platform {
                 dpi: spot.dpi,
             };
             if self.hwnd == 0 {
-                self.hwnd = create_window(frame.x, frame.y, frame.w, frame.h);
+                self.hwnd = create_window(frame.x, frame.y, frame.w, frame.h, spot.taskbar);
                 if self.hwnd == 0 {
                     return;
                 }
@@ -222,13 +471,86 @@ mod platform {
                     move_window(self.hwnd, frame.x, frame.y);
                 }
                 self.frame = Some(frame);
-                self.reveal();
+                self.reveal(spot.taskbar);
                 return;
             }
-            if paint(self.hwnd, &frame, &layout) {
+            let hwnd = self.hwnd;
+            let (temp_font, label_font) = self.fonts_for(layout.temp_px, layout.label_px, frame.dpi);
+            let uxtheme = self.uxtheme_for(hwnd);
+            let ok = {
+                let Some(dib) = self.dib_for(frame.w, frame.h) else {
+                    return;
+                };
+                paint(hwnd, dib, uxtheme, &frame, &layout, temp_font, label_font)
+            };
+            if ok {
                 self.frame = Some(frame);
-                self.reveal();
+                self.reveal(spot.taskbar);
             }
+        }
+
+        fn is_light_theme(&mut self, spot: &Spot) -> bool {
+            let dirty = THEME_DIRTY.replace(false);
+            if !dirty {
+                if let Some(cache) = &self.theme {
+                    if cache.checked_at.elapsed() < THEME_TTL {
+                        return cache.light;
+                    }
+                }
+            }
+            let light = system_uses_light_theme().unwrap_or_else(|| {
+                background_is_light(spot.tray_left.saturating_add(8), spot.y, spot.h)
+            });
+            self.theme = Some(ThemeCache {
+                light,
+                checked_at: Instant::now(),
+            });
+            light
+        }
+
+        fn fonts_for(&mut self, temp_px: i32, label_px: i32, dpi: i32) -> (isize, isize) {
+            let reuse = self
+                .fonts
+                .as_ref()
+                .is_some_and(|f| f.temp_px == temp_px && f.label_px == label_px && f.dpi == dpi);
+            if !reuse {
+                self.fonts = Some(FontCache {
+                    temp_px,
+                    label_px,
+                    dpi,
+                    temp_font: create_font(temp_px, dpi, FW_SEMIBOLD),
+                    label_font: create_font(label_px, dpi, FW_NORMAL),
+                });
+            }
+            let cache = self.fonts.as_ref().unwrap();
+            (cache.temp_font, cache.label_font)
+        }
+
+        fn dib_for(&mut self, w: i32, h: i32) -> Option<&Dib> {
+            let reuse = self
+                .dib
+                .as_ref()
+                .is_some_and(|(dw, dh, _)| *dw == w && *dh == h);
+            if !reuse {
+                self.dib = Dib::new(w, h).map(|dib| (w, h, dib));
+            }
+            self.dib.as_ref().map(|(_, _, dib)| dib)
+        }
+
+        fn uxtheme_for(&mut self, hwnd: isize) -> isize {
+            let dirty = UXTHEME_DIRTY.replace(false);
+            let reuse = !dirty && self.uxtheme.as_ref().is_some_and(|t| t.hwnd == hwnd);
+            if !reuse {
+                self.uxtheme = None;
+                if let Some(api) = theme_api() {
+                    let class = wide("TASKBAND");
+                    let handle = unsafe { (api.open)(hwnd, class.as_ptr()) };
+                    if handle != 0 {
+                        self.uxtheme = Some(ThemeHandle { hwnd, handle });
+                    }
+                }
+            }
+            self.uxtheme.as_ref().map(|t| t.handle).unwrap_or(0)
         }
 
         fn forget_dead_window(&mut self) {
@@ -236,22 +558,8 @@ mod platform {
                 self.hwnd = 0;
                 self.shown = false;
                 self.frame = None;
+                self.uxtheme = None;
             }
-        }
-
-        fn sample_if_due(&mut self) {
-            let due = self
-                .sampled
-                .map(|at| at.elapsed() >= Duration::from_secs(1))
-                .unwrap_or(true);
-            if !due {
-                return;
-            }
-            if self.probe.is_none() {
-                self.probe = crate::cputemp::Probe::open();
-            }
-            self.celsius = self.probe.as_ref().and_then(|probe| probe.celsius());
-            self.sampled = Some(Instant::now());
         }
 
         fn layout_for(&mut self, cols: &[Col], dpi: i32, tray_h: i32) -> Layout {
@@ -264,7 +572,11 @@ mod platform {
                     return prev.layout.clone();
                 }
             }
-            let layout = layout_columns(cols, dpi, tray_h);
+            let (temp_px, label_px, temp_h, label_h, gap_y) = fit_fonts(dpi, tray_h);
+            let (temp_font, label_font) = self.fonts_for(temp_px, label_px, dpi);
+            let layout = layout_columns(
+                cols, dpi, temp_px, label_px, temp_h, label_h, gap_y, temp_font, label_font,
+            );
             self.measured = Some(Measured {
                 cols: key,
                 dpi,
@@ -284,7 +596,7 @@ mod platform {
             self.shown = false;
         }
 
-        fn reveal(&mut self) {
+        fn reveal(&mut self, taskbar: isize) {
             if self.hwnd == 0 {
                 return;
             }
@@ -292,7 +604,7 @@ mod platform {
                 unsafe { ShowWindow(self.hwnd, SW_SHOWNOACTIVATE) };
                 self.shown = true;
             }
-            keep_visible(self.hwnd);
+            keep_visible(self.hwnd, taskbar);
         }
 
         fn destroy(&mut self) {
@@ -308,6 +620,10 @@ mod platform {
             }
             self.shown = false;
             self.frame = None;
+            self.measured = None;
+            self.fonts = None;
+            self.dib = None;
+            self.uxtheme = None;
         }
     }
 
@@ -323,7 +639,7 @@ mod platform {
     fn temp_text(shown: Option<i64>) -> String {
         match shown {
             Some(value) => format!("{value}℃"),
-            None => "--°C".to_string(),
+            None => "--℃".to_string(),
         }
     }
 
@@ -339,14 +655,15 @@ mod platform {
 
     fn move_window(hwnd: isize, x: i32, y: i32) {
         unsafe {
-            let flags = SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER;
-            let insert = if menu_is_open() {
-                SetWindowPos(hwnd, 0, x, y, 0, 0, flags | SWP_NOZORDER);
-                return;
-            } else {
-                HWND_TOPMOST
-            };
-            SetWindowPos(hwnd, insert, x, y, 0, 0, flags);
+            SetWindowPos(
+                hwnd,
+                0,
+                x,
+                y,
+                0,
+                0,
+                SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_NOZORDER,
+            );
         }
     }
 
@@ -360,14 +677,18 @@ mod platform {
         x1: i32,
     }
 
-    fn paint(hwnd: isize, frame: &Frame, layout: &Layout) -> bool {
-        let Some(dib) = Dib::new(frame.w, frame.h) else {
-            return false;
-        };
-        let temp_font = create_font(layout.temp_px, frame.dpi, FW_SEMIBOLD);
-        let label_font = create_font(layout.label_px, frame.dpi, FW_NORMAL);
+    fn paint(
+        hwnd: isize,
+        dib: &Dib,
+        theme: isize,
+        frame: &Frame,
+        layout: &Layout,
+        temp_font: isize,
+        label_font: isize,
+    ) -> bool {
+        dib.clear();
         let drawn = drawn_columns(frame, layout);
-        let themed = draw_theme_columns(hwnd, dib.dc, temp_font, label_font, &drawn)
+        let themed = draw_theme_columns(theme, dib.dc, temp_font, label_font, &drawn)
             && has_alpha(dib.bits, dib.count);
         if !themed {
             dib.clear();
@@ -381,12 +702,17 @@ mod platform {
             }
         }
         for col in &drawn {
-            tint_span(dib.bits, frame.w, frame.h, col.x0, col.x1, col.color);
+            tint_span(
+                dib.bits,
+                frame.w,
+                frame.h,
+                col.x0,
+                col.x1,
+                col.color,
+                themed,
+            );
         }
-        let ok = present_window(hwnd, dib.dc, frame.x, frame.y, frame.w, frame.h);
-        delete_font(dib.dc, temp_font);
-        delete_font(dib.dc, label_font);
-        ok
+        present_window(hwnd, dib.dc, frame.x, frame.y, frame.w, frame.h)
     }
 
     fn drawn_columns(frame: &Frame, layout: &Layout) -> Vec<Drawn> {
@@ -434,7 +760,7 @@ mod platform {
     }
 
     fn draw_theme_columns(
-        hwnd: isize,
+        theme: isize,
         dc: isize,
         temp_font: isize,
         label_font: isize,
@@ -443,15 +769,10 @@ mod platform {
         let Some(api) = theme_api() else {
             return false;
         };
-        if temp_font == 0 || label_font == 0 || drawn.is_empty() {
+        if theme == 0 || temp_font == 0 || label_font == 0 || drawn.is_empty() {
             return false;
         }
         unsafe {
-            let class = wide("TASKBAND");
-            let theme = (api.open)(hwnd, class.as_ptr());
-            if theme == 0 {
-                return false;
-            }
             SetBkMode(dc, TRANSPARENT);
             let mut ok = true;
             for col in drawn {
@@ -459,7 +780,6 @@ mod platform {
                 ok &= draw_theme_line(api, theme, dc, temp_font, &col.temp, col.temp_rc, &opts);
                 ok &= draw_theme_line(api, theme, dc, label_font, &col.label, col.label_rc, &opts);
             }
-            (api.close)(theme);
             ok
         }
     }
@@ -502,14 +822,33 @@ mod platform {
         pixels(bits, count).iter().any(|px| px >> 24 != 0)
     }
 
-    fn tint_span(bits: *mut u8, width: i32, height: i32, x0: i32, x1: i32, color: u32) {
+    fn tint_span(
+        bits: *mut u8,
+        width: i32,
+        height: i32,
+        x0: i32,
+        x1: i32,
+        color: u32,
+        from_alpha: bool,
+    ) {
         if width <= 0 || height <= 0 {
             return;
         }
         let stride = width as usize;
         let count = stride.saturating_mul(height as usize);
         let px = pixels(bits, count);
-        let from_alpha = px.iter().any(|pixel| pixel >> 24 != 0);
+        tint_span_slice(px, width as usize, height as usize, x0, x1, color, from_alpha);
+    }
+
+    fn tint_span_slice(
+        px: &mut [u32],
+        stride: usize,
+        height: usize,
+        x0: i32,
+        x1: i32,
+        color: u32,
+        from_alpha: bool,
+    ) {
         let tr = color & 0xff;
         let tg = (color >> 8) & 0xff;
         let tb = (color >> 16) & 0xff;
@@ -518,7 +857,7 @@ mod platform {
         if x0 >= x1 {
             return;
         }
-        for y in 0..height as usize {
+        for y in 0..height {
             for x in x0..x1 {
                 let pixel = &mut px[y * stride + x];
                 let value = *pixel;
@@ -713,20 +1052,26 @@ mod platform {
         }
     }
 
-    fn layout_columns(cols: &[Col], dpi: i32, tray_h: i32) -> Layout {
-        let (temp_px, label_px, temp_h, label_h, gap_y) = fit_fonts(dpi, tray_h);
+    #[allow(clippy::too_many_arguments)]
+    fn layout_columns(
+        cols: &[Col],
+        dpi: i32,
+        temp_px: i32,
+        label_px: i32,
+        temp_h: i32,
+        label_h: i32,
+        gap_y: i32,
+        temp_font: isize,
+        label_font: isize,
+    ) -> Layout {
         let col_gap = css_device(8, dpi);
         let dc = unsafe { CreateCompatibleDC(0) };
-        let temp_font = create_font(temp_px, dpi, FW_SEMIBOLD);
-        let label_font = create_font(label_px, dpi, FW_NORMAL);
         let mut widths = Vec::with_capacity(cols.len());
         for col in cols {
             let (temp_w, _) = text_extent(dc, temp_font, &col.text);
             let (label_w, _) = text_extent(dc, label_font, &col.label);
             widths.push(temp_w.max(label_w).saturating_add(4).clamp(8, 800));
         }
-        delete_font(dc, temp_font);
-        delete_font(dc, label_font);
         if dc != 0 {
             unsafe { DeleteDC(dc) };
         }
@@ -1010,6 +1355,7 @@ mod platform {
     }
 
     struct Spot {
+        taskbar: isize,
         tray_left: i32,
         y: i32,
         h: i32,
@@ -1018,7 +1364,7 @@ mod platform {
 
     fn measure() -> Option<Spot> {
         unsafe {
-            let taskbar = FindWindowW(wide("Shell_TrayWnd").as_ptr(), std::ptr::null());
+            let taskbar = FindWindowW(shell_tray_class(), std::ptr::null());
             if taskbar == 0 {
                 return None;
             }
@@ -1039,10 +1385,10 @@ mod platform {
             if !is_bottom_bar(&bar, &info.rc_monitor) {
                 return None;
             }
-            if is_exclusive_fullscreen(&info.rc_monitor) {
+            if is_exclusive_fullscreen(taskbar, &info.rc_monitor) {
                 return None;
             }
-            let tray = FindWindowExW(taskbar, 0, wide("TrayNotifyWnd").as_ptr(), std::ptr::null());
+            let tray = FindWindowExW(taskbar, 0, tray_notify_class(), std::ptr::null());
             let mut tray_left = bar.right;
             if tray != 0 {
                 let mut tray_rect = Rect::zero();
@@ -1051,6 +1397,7 @@ mod platform {
                 }
             }
             Some(Spot {
+                taskbar,
                 tray_left,
                 y: bar.top,
                 h: bar.bottom - bar.top,
@@ -1103,13 +1450,39 @@ mod platform {
             && bar.top < monitor.bottom - 16
     }
 
-    fn is_exclusive_fullscreen(monitor: &Rect) -> bool {
+    fn rect_covers_monitor(rc: &Rect, monitor: &Rect) -> bool {
+        let mw = monitor.right - monitor.left;
+        let mh = monitor.bottom - monitor.top;
+        (rc.right - rc.left) >= mw - 4
+            && (rc.bottom - rc.top) >= mh - 4
+            && rc.left <= monitor.left + 4
+            && rc.top <= monitor.top + 4
+            && rc.right >= monitor.right - 4
+            && rc.bottom >= monitor.bottom - 4
+    }
+
+    fn rects_intersect(a: &Rect, b: &Rect) -> bool {
+        a.left < b.right && a.right > b.left && a.top < b.bottom && a.bottom > b.top
+    }
+
+    fn is_exclusive_fullscreen(taskbar: isize, monitor: &Rect) -> bool {
         unsafe {
             let fg = GetForegroundWindow();
             if fg == 0 || is_shell_window(fg) {
                 return false;
             }
             if IsWindowVisible(fg) == 0 || IsIconic(fg) != 0 {
+                return false;
+            }
+            let ex = GetWindowLongPtrW(fg, GWL_EXSTYLE) as u32;
+            if ex & (WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE) != 0 {
+                return false;
+            }
+            let mut fg_pid = 0u32;
+            let mut tb_pid = 0u32;
+            GetWindowThreadProcessId(fg, &mut fg_pid);
+            GetWindowThreadProcessId(taskbar, &mut tb_pid);
+            if fg_pid != 0 && fg_pid == tb_pid && class_name(fg) != "CabinetWClass" {
                 return false;
             }
             let mut rc = Rect::zero();
@@ -1120,12 +1493,7 @@ mod platform {
             if style & WS_CAPTION != 0 {
                 return false;
             }
-            let mw = monitor.right - monitor.left;
-            let mh = monitor.bottom - monitor.top;
-            (rc.right - rc.left) >= mw - 4
-                && (rc.bottom - rc.top) >= mh - 4
-                && rc.left <= monitor.left + 4
-                && rc.top <= monitor.top + 4
+            rect_covers_monitor(&rc, monitor)
         }
     }
 
@@ -1140,16 +1508,18 @@ mod platform {
                 | "ForegroundStaging"
                 | "Windows.UI.Core.CoreWindow"
                 | "XamlExplorerHostIslandWindow"
+                | "TopLevelWindowForOverflowXamlIsland"
+                | "Xaml_WindowedPopupClass"
                 | "Windows.UI.Composition.DesktopWindowContentBridge"
                 | "NotifyIconOverflowWindow"
                 | "TrayNotifyWnd"
+                | "TaskListThumbnailWnd"
                 | "DummyDWMListenerWindow"
         )
     }
 
-    fn keep_visible(hwnd: isize) {
+    fn keep_visible(hwnd: isize, taskbar: isize) {
         unsafe {
-            let taskbar = FindWindowW(wide("Shell_TrayWnd").as_ptr(), std::ptr::null());
             if taskbar != 0 && GetWindowLongPtrW(hwnd, GWLP_HWNDPARENT) != taskbar {
                 SetWindowLongPtrW(hwnd, GWLP_HWNDPARENT, taskbar);
             }
@@ -1175,18 +1545,23 @@ mod platform {
             } else if IsWindowVisible(hwnd) == 0 {
                 ShowWindow(hwnd, SW_SHOWNOACTIVATE);
             }
-            lift_above_taskbar(hwnd);
+            lift_above_taskbar(hwnd, taskbar);
         }
     }
 
-    fn lift_above_taskbar(hwnd: isize) {
+    fn lift_above_taskbar(hwnd: isize, taskbar: isize) {
         unsafe {
-            let taskbar = FindWindowW(wide("Shell_TrayWnd").as_ptr(), std::ptr::null());
-            if taskbar == 0 || menu_is_open() {
+            if taskbar == 0 {
                 return;
             }
-            let desktop = show_desktop_active();
-            if !desktop && !window_is_above(taskbar, hwnd) {
+            let fg = GetForegroundWindow();
+            if overlapping_classic_popup(hwnd, fg) {
+                return;
+            }
+            let lost_topmost = (GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST) == 0;
+            let taskbar_above = lost_topmost || window_is_above(taskbar, hwnd);
+            let desktop_above = is_desktop_window(fg) && window_is_above(fg, hwnd);
+            if !taskbar_above && !desktop_above {
                 return;
             }
             SetWindowPos(
@@ -1202,10 +1577,13 @@ mod platform {
     }
 
     fn window_is_above(upper: isize, lower: isize) -> bool {
+        if upper == 0 || lower == 0 || upper == lower {
+            return false;
+        }
         unsafe {
             let mut hwnd = GetWindow(lower, GW_HWNDPREV);
             let mut steps = 0;
-            while hwnd != 0 && steps < 48 {
+            while hwnd != 0 && steps < 512 {
                 if hwnd == upper {
                     return true;
                 }
@@ -1216,16 +1594,33 @@ mod platform {
         }
     }
 
-    fn show_desktop_active() -> bool {
-        matches!(
-            class_name(unsafe { GetForegroundWindow() }).as_str(),
-            "Progman" | "WorkerW"
-        )
+    fn is_desktop_window(hwnd: isize) -> bool {
+        if hwnd == 0 {
+            return false;
+        }
+        matches!(class_name(hwnd).as_str(), "Progman" | "WorkerW")
     }
 
-    fn menu_is_open() -> bool {
-        let class = class_name(unsafe { GetForegroundWindow() });
-        class == "#32768" || class == "NotifyIconOverflowWindow"
+    /// Only yield Z-order to classic desktop-band popups (#32768 menus or Win10 overflow)
+    /// when they physically overlap our window. Win11 XAML flyouts/overflow islands sit
+    /// in a higher system Z-band and cannot be covered by a desktop-band topmost window,
+    /// so we must still lift above Shell_TrayWnd while they are active or during tray drag.
+    fn overlapping_classic_popup(hwnd: isize, fg: isize) -> bool {
+        if fg == 0 || fg == hwnd {
+            return false;
+        }
+        let class = class_name(fg);
+        if class != "#32768" && class != "NotifyIconOverflowWindow" {
+            return false;
+        }
+        unsafe {
+            let mut our_rc = Rect::zero();
+            let mut fg_rc = Rect::zero();
+            if GetWindowRect(hwnd, &mut our_rc) == 0 || GetWindowRect(fg, &mut fg_rc) == 0 {
+                return true;
+            }
+            rects_intersect(&our_rc, &fg_rc)
+        }
     }
 
     fn class_name(hwnd: isize) -> String {
@@ -1262,21 +1657,22 @@ mod platform {
         }
     }
 
-    fn create_window(x: i32, y: i32, w: i32, h: i32) -> isize {
+    fn create_window(x: i32, y: i32, w: i32, h: i32, taskbar: isize) -> isize {
         if !ensure_class() {
             return 0;
         }
         unsafe {
             let class = wide(CLASS_NAME);
             let title = wide("");
-            let tray_class = wide("Shell_TrayWnd");
-            let taskbar = FindWindowW(tray_class.as_ptr(), std::ptr::null());
             let ex = WS_EX_LAYERED
                 | WS_EX_TOOLWINDOW
                 | WS_EX_TOPMOST
                 | WS_EX_TRANSPARENT
                 | WS_EX_NOACTIVATE;
             let style = WS_POPUP | WS_CLIPSIBLINGS | WS_CLIPCHILDREN;
+            // Own by Shell_TrayWnd so DWM atomically keeps us above the taskbar with zero
+            // flicker during tray drags; our MsgWaitForMultipleObjectsEx(MWMO_INPUTAVAILABLE)
+            // loop services inter-thread messages in <0.1ms so explorer.exe never stalls.
             let hwnd = CreateWindowExW(
                 ex,
                 class.as_ptr(),
@@ -1338,13 +1734,24 @@ mod platform {
     fn drain_messages() {
         unsafe {
             let mut msg = MsgBuf { bytes: [0; 64] };
-            let mut n = 0;
-            while n < 64 && PeekMessageW(std::ptr::from_mut(&mut msg).cast(), 0, 0, 0, 1) != 0 {
+            while PeekMessageW(std::ptr::from_mut(&mut msg).cast(), 0, 0, 0, PM_REMOVE) != 0 {
                 TranslateMessage(std::ptr::from_ref(&msg).cast());
                 DispatchMessageW(std::ptr::from_ref(&msg).cast());
-                n += 1;
             }
         }
+    }
+
+    unsafe extern "system" fn win_event_proc(
+        _hook: isize,
+        _event: u32,
+        _hwnd: isize,
+        _id_object: i32,
+        _id_child: i32,
+        _event_thread: u32,
+        _event_time: u32,
+    ) {
+        NEEDS_TICK.set(true);
+        FOLLOWUP_AT.with(|cell| cell.set(Some(Instant::now() + FOLLOWUP_DELAY)));
     }
 
     unsafe extern "system" fn wnd_proc(
@@ -1353,6 +1760,19 @@ mod platform {
         wparam: usize,
         lparam: isize,
     ) -> isize {
+        if msg == WM_SETTINGCHANGE {
+            THEME_DIRTY.set(true);
+            UXTHEME_DIRTY.set(true);
+            NEEDS_TICK.set(true);
+        } else if msg == WM_THEMECHANGED {
+            UXTHEME_DIRTY.set(true);
+            NEEDS_TICK.set(true);
+        } else if msg == WM_DISPLAYCHANGE
+            || msg == WM_DPICHANGED
+            || (taskbar_created_msg() != 0 && msg == taskbar_created_msg())
+        {
+            NEEDS_TICK.set(true);
+        }
         if !ALLOW_HIDE.load(Ordering::SeqCst) {
             match msg {
                 WM_WINDOWPOSCHANGING if lparam != 0 => {
@@ -1375,6 +1795,16 @@ mod platform {
     fn wide(text: &str) -> Vec<u16> {
         text.encode_utf16().chain(std::iter::once(0)).collect()
     }
+
+    type WinEventProc = unsafe extern "system" fn(
+        hook: isize,
+        event: u32,
+        hwnd: isize,
+        id_object: i32,
+        id_child: i32,
+        event_thread: u32,
+        event_time: u32,
+    );
 
     #[repr(C, align(16))]
     struct MsgBuf {
@@ -1518,6 +1948,7 @@ mod platform {
             title: *const u16,
         ) -> isize;
         fn GetWindowRect(hwnd: isize, rect: *mut Rect) -> i32;
+        fn GetWindowThreadProcessId(hwnd: isize, pid: *mut u32) -> u32;
         fn GetForegroundWindow() -> isize;
         fn GetClassNameW(hwnd: isize, class: *mut u16, max: i32) -> i32;
         fn IsWindowVisible(hwnd: isize) -> i32;
@@ -1545,6 +1976,7 @@ mod platform {
         fn SetWindowPlacement(hwnd: isize, place: *const WindowPlacement) -> i32;
         fn DefWindowProcW(hwnd: isize, msg: u32, wparam: usize, lparam: isize) -> isize;
         fn RegisterClassExW(class: *const WndClassEx) -> u16;
+        fn RegisterWindowMessageW(name: *const u16) -> u32;
         fn CreateWindowExW(
             ex: u32,
             class: *const u16,
@@ -1563,6 +1995,23 @@ mod platform {
         fn PeekMessageW(msg: *mut u8, hwnd: isize, min: u32, max: u32, remove: u32) -> i32;
         fn TranslateMessage(msg: *const u8) -> i32;
         fn DispatchMessageW(msg: *const u8) -> isize;
+        fn MsgWaitForMultipleObjectsEx(
+            count: u32,
+            handles: *const isize,
+            millis: u32,
+            wake_mask: u32,
+            flags: u32,
+        ) -> u32;
+        fn SetWinEventHook(
+            event_min: u32,
+            event_max: u32,
+            hmod_win_event_proc: isize,
+            pfn_win_event_proc: WinEventProc,
+            id_process: u32,
+            id_thread: u32,
+            flags: u32,
+        ) -> isize;
+        fn UnhookWinEvent(hook: isize) -> i32;
         fn DrawTextW(hdc: isize, text: *const u16, cch: i32, rect: *mut Rect, format: u32) -> i32;
         fn UpdateLayeredWindow(
             hwnd: isize,
@@ -1646,5 +2095,92 @@ mod platform {
         fn LoadLibraryW(name: *const u16) -> isize;
         fn GetProcAddress(module: isize, name: *const u8) -> *mut ();
         fn GetLastError() -> u32;
+        fn CreateEventW(
+            attr: *const u8,
+            manual_reset: i32,
+            initial_state: i32,
+            name: *const u16,
+        ) -> isize;
+        fn SetEvent(event: isize) -> i32;
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::{
+            rect_covers_monitor, rects_intersect, temp_text, tint_span_slice, Rect, COLOR_LIGHT,
+        };
+
+        #[test]
+        fn rects_intersect_detects_overlap_and_disjoint() {
+            let bar = Rect {
+                left: 1600,
+                top: 1032,
+                right: 1700,
+                bottom: 1080,
+            };
+            let above_bar = Rect {
+                left: 1600,
+                top: 800,
+                right: 1800,
+                bottom: 1020,
+            };
+            let overlapping = Rect {
+                left: 1650,
+                top: 900,
+                right: 1850,
+                bottom: 1060,
+            };
+            assert!(!rects_intersect(&bar, &above_bar));
+            assert!(rects_intersect(&bar, &overlapping));
+        }
+
+        #[test]
+        fn fullscreen_check_ignores_left_or_top_secondary_monitor() {
+            let primary = Rect {
+                left: 0,
+                top: 0,
+                right: 1920,
+                bottom: 1080,
+            };
+            let full_primary = Rect {
+                left: 0,
+                top: 0,
+                right: 1920,
+                bottom: 1080,
+            };
+            let full_left_secondary = Rect {
+                left: -1920,
+                top: 0,
+                right: 0,
+                bottom: 1080,
+            };
+            let full_top_secondary = Rect {
+                left: 0,
+                top: -1080,
+                right: 1920,
+                bottom: 0,
+            };
+            assert!(rect_covers_monitor(&full_primary, &primary));
+            assert!(!rect_covers_monitor(&full_left_secondary, &primary));
+            assert!(!rect_covers_monitor(&full_top_secondary, &primary));
+        }
+
+        #[test]
+        fn tint_span_preserves_second_column_in_gdi_fallback() {
+            // Two 2x1 columns side by side drawn by GDI (alpha == 0, white RGB).
+            let mut px = [0x00FF_FFFFu32, 0x0080_8080, 0x00FF_FFFF, 0x00C0_C0C0];
+            tint_span_slice(&mut px, 4, 1, 0, 2, COLOR_LIGHT, false);
+            tint_span_slice(&mut px, 4, 1, 2, 4, COLOR_LIGHT, false);
+            assert_eq!(px[0] >> 24, 0xFF);
+            assert_eq!(px[1] >> 24, 0x80);
+            assert_eq!(px[2] >> 24, 0xFF);
+            assert_eq!(px[3] >> 24, 0xC0);
+        }
+
+        #[test]
+        fn temp_text_uses_consistent_unit() {
+            assert_eq!(temp_text(Some(52)), "52℃");
+            assert_eq!(temp_text(None), "--℃");
+        }
     }
 }

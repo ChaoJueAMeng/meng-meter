@@ -1,6 +1,7 @@
 use serde::{Deserialize, Serialize};
 use std::fs;
-use tauri::{AppHandle, Manager};
+use tauri::window::Color;
+use tauri::{AppHandle, Emitter, Manager};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -98,13 +99,33 @@ pub fn save(app: &AppHandle, settings: &Settings) -> Result<(), String> {
     fs::write(path, bytes).map_err(|e| e.to_string())
 }
 
-pub fn apply(app: &AppHandle, settings: &Settings) {
-    let _ = set_autostart(settings.autostart);
-    apply_floating(app, settings.floating);
-    crate::gpu::set_prefer(settings.gpu_id.clone());
-    crate::taskbar::set_sources(settings.taskbar_temp, settings.taskbar_gpu);
-    crate::overlay::apply(app, settings);
-    let _ = crate::journal::prune(app, settings.log_keep_days);
+pub fn apply(app: &AppHandle, prev: Option<&Settings>, settings: &Settings) {
+    if prev.is_none_or(|p| p.autostart != settings.autostart) {
+        let _ = set_autostart(settings.autostart);
+    }
+    if prev.is_none_or(|p| p.floating != settings.floating) {
+        apply_floating(app, settings.floating);
+    }
+    if prev.is_none_or(|p| p.gpu_id != settings.gpu_id) {
+        crate::gpu::set_prefer(settings.gpu_id.clone());
+    }
+    if prev.is_none_or(|p| {
+        p.taskbar_temp != settings.taskbar_temp || p.taskbar_gpu != settings.taskbar_gpu
+    }) {
+        crate::taskbar::set_sources(settings.taskbar_temp, settings.taskbar_gpu);
+    }
+    if prev.is_none_or(|p| {
+        p.overlay_locked != settings.overlay_locked
+            || p.overlay_visible != settings.overlay_visible
+            || p.overlay_cpu != settings.overlay_cpu
+            || p.overlay_gpu != settings.overlay_gpu
+            || p.overlay_fps != settings.overlay_fps
+    }) {
+        crate::overlay::apply(app, settings);
+    }
+    if prev.is_none_or(|p| p.log_keep_days != settings.log_keep_days) {
+        let _ = crate::journal::prune(app, settings.log_keep_days);
+    }
 }
 
 fn apply_floating(app: &AppHandle, enabled: bool) {
@@ -112,11 +133,13 @@ fn apply_floating(app: &AppHandle, enabled: bool) {
         return;
     };
     if enabled {
+        let _ = win.set_background_color(Some(Color(0, 0, 0, 0)));
         let _ = win.show();
         let _ = win.set_always_on_top(true);
     } else {
         let _ = win.hide();
     }
+    let _ = app.emit_to("main", "floating-visible", enabled);
 }
 
 pub fn set_autostart(enable: bool) -> Result<(), String> {
@@ -133,7 +156,7 @@ pub fn set_autostart(enable: bool) -> Result<(), String> {
 
 #[cfg(windows)]
 mod autostart {
-    const HKEY_CURRENT_USER: isize = 0x8000_0001u32 as isize;
+    const HKEY_CURRENT_USER: isize = 0x8000_0001u32 as i32 as isize;
     const KEY_SET_VALUE: u32 = 0x0002;
     const REG_OPTION_NON_VOLATILE: u32 = 0;
     const REG_SZ: u32 = 1;

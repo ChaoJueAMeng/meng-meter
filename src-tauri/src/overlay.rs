@@ -145,10 +145,17 @@ pub fn begin_drag(app: AppHandle, kind: String) {
         let _guard = DragGuard;
         let c0x = cursor0.x as i32;
         let c0y = cursor0.y as i32;
+        let mut last_cursor = Some((c0x, c0y));
         loop {
             thread::sleep(Duration::from_millis(8));
             if LOCKED.load(Ordering::SeqCst) || !crate::wininput::left_down() {
                 break;
+            }
+            if let Some(cur) = crate::wininput::cursor_pos() {
+                if last_cursor == Some(cur) {
+                    continue;
+                }
+                last_cursor = Some(cur);
             }
             let app2 = app.clone();
             let kind2 = kind.clone();
@@ -214,10 +221,17 @@ pub fn begin_resize(app: AppHandle, kind: String, corner: String) {
         let _guard = DragGuard;
         let c0x = cursor0.x as i32;
         let c0y = cursor0.y as i32;
+        let mut last_cursor = Some((c0x, c0y));
         loop {
             thread::sleep(Duration::from_millis(8));
             if LOCKED.load(Ordering::SeqCst) || !crate::wininput::left_down() {
                 break;
+            }
+            if let Some(cur) = crate::wininput::cursor_pos() {
+                if last_cursor == Some(cur) {
+                    continue;
+                }
+                last_cursor = Some(cur);
             }
             let app2 = app.clone();
             let kind2 = kind.clone();

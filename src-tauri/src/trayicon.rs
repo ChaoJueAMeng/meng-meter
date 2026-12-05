@@ -1,9 +1,17 @@
+use std::sync::OnceLock;
 use tauri::image::Image;
 
 pub const ID: &str = "meter";
 pub const SAMPLES: usize = 28;
 
 const SIZE: u32 = 64;
+const FRAME_MIN: f32 = 1.5;
+const FRAME_MAX: f32 = SIZE as f32 - 1.5;
+const RADIUS: f32 = 7.0;
+const PLOT_L: f32 = 8.0;
+const PLOT_R: f32 = SIZE as f32 - 8.0;
+const PLOT_T: f32 = 8.5;
+const PLOT_B: f32 = SIZE as f32 - 8.5;
 
 #[derive(Clone, Copy)]
 struct PlotPoint {
@@ -22,65 +30,85 @@ pub fn color_for(percent: f64) -> (u8, u8, u8) {
     }
 }
 
-pub fn render(history: &[f64]) -> Image<'static> {
-    let size = SIZE as usize;
-    let mut rgba = vec![0u8; size * size * 4];
-
-    let s = SIZE as f32;
-    let frame_min = 1.5;
-    let frame_max = s - 1.5;
-    let radius = 7.0;
-    let plot_l = 8.0;
-    let plot_r = s - 8.0;
-    let plot_t = 8.5;
-    let plot_b = s - 8.5;
-    let points = plot_points(history, plot_l, plot_r, plot_t, plot_b);
-
-    for y in 0..size {
-        for x in 0..size {
-            let fx = x as f32 + 0.5;
+fn base_template() -> &'static Vec<u8> {
+    static BASE: OnceLock<Vec<u8>> = OnceLock::new();
+    BASE.get_or_init(|| {
+        let size = SIZE as usize;
+        let mut rgba = vec![0u8; size * size * 4];
+        for y in 0..size {
             let fy = y as f32 + 0.5;
-            let frame = cover(-rbox(
-                fx, fy, frame_min, frame_min, frame_max, frame_max, radius,
-            ));
-            if frame <= 0.0 {
-                continue;
-            }
+            for x in 0..size {
+                let fx = x as f32 + 0.5;
+                let sdf = rbox(fx, fy, FRAME_MIN, FRAME_MIN, FRAME_MAX, FRAME_MAX, RADIUS);
+                let frame = cover(-sdf);
+                if frame <= 0.0 {
+                    continue;
+                }
+                blend(&mut rgba, x, y, (12, 13, 16), frame);
 
-            blend(&mut rgba, x, y, (12, 13, 16), frame);
+                let inner = cover(-rbox(
+                    fx,
+                    fy,
+                    PLOT_L - 1.2,
+                    PLOT_T - 1.2,
+                    PLOT_R + 1.2,
+                    PLOT_B + 1.2,
+                    3.2,
+                ));
+                if inner > 0.0 {
+                    blend(&mut rgba, x, y, (8, 9, 12), inner * frame);
+                }
 
-            let inner = cover(-rbox(
-                fx,
-                fy,
-                plot_l - 1.2,
-                plot_t - 1.2,
-                plot_r + 1.2,
-                plot_b + 1.2,
-                3.2,
-            ));
-            if inner > 0.0 {
-                blend(&mut rgba, x, y, (8, 9, 12), inner * frame);
-            }
-
-            let in_plot = fx >= plot_l && fx <= plot_r && fy >= plot_t && fy <= plot_b + 0.5;
-            if in_plot {
-                if let Some((ly, percent)) = sample_at(&points, fx) {
-                    let cover_px = (fy - (ly - 0.9) + 0.5).clamp(0.0, 1.0);
-                    if cover_px > 0.0 {
-                        blend(&mut rgba, x, y, color_for(percent as f64), cover_px);
-                    }
+                let edge = (0.9 - sdf.abs()).clamp(0.0, 1.0);
+                if edge > 0.0 {
+                    blend(&mut rgba, x, y, (46, 48, 56), edge * 0.95);
                 }
             }
+        }
+        rgba
+    })
+}
 
-            let sdf = rbox(fx, fy, frame_min, frame_min, frame_max, frame_max, radius);
-            let edge = (0.9 - sdf.abs()).clamp(0.0, 1.0);
-            if edge > 0.0 {
-                blend(&mut rgba, x, y, (46, 48, 56), edge * 0.95);
+fn render_rgba(history: &[f64]) -> Vec<u8> {
+    let size = SIZE as usize;
+    let mut rgba = base_template().clone();
+    let points = plot_points(history, PLOT_L, PLOT_R, PLOT_T, PLOT_B);
+    if points.len() < 2 {
+        return rgba;
+    }
+
+    let x_start = (PLOT_L - 0.5).ceil().max(0.0) as usize;
+    let x_end = ((PLOT_R - 0.5).floor() as usize).min(size - 1);
+    let y_start = (PLOT_T - 0.5).ceil().max(0.0) as usize;
+    let y_end = ((PLOT_B).floor() as usize).min(size - 1);
+
+    for x in x_start..=x_end {
+        let fx = x as f32 + 0.5;
+        if fx < PLOT_L || fx > PLOT_R {
+            continue;
+        }
+        let Some((ly, percent)) = sample_at(&points, fx) else {
+            continue;
+        };
+        let color = color_for(percent as f64);
+        let first_y = ((ly - 1.4 - 0.5).floor().max(y_start as f32)) as usize;
+        for y in first_y..=y_end {
+            let fy = y as f32 + 0.5;
+            if fy < PLOT_T || fy > PLOT_B + 0.5 {
+                continue;
+            }
+            let cover_px = (fy - (ly - 0.9) + 0.5).clamp(0.0, 1.0);
+            if cover_px > 0.0 {
+                blend(&mut rgba, x, y, color, cover_px);
             }
         }
     }
 
-    Image::new_owned(rgba, SIZE, SIZE)
+    rgba
+}
+
+pub fn render(history: &[f64]) -> Image<'static> {
+    Image::new_owned(render_rgba(history), SIZE, SIZE)
 }
 
 fn plot_points(history: &[f64], left: f32, right: f32, top: f32, bottom: f32) -> Vec<PlotPoint> {
@@ -171,4 +199,66 @@ fn blend(buf: &mut [u8], x: usize, y: usize, rgb: (u8, u8, u8), alpha: f32) {
     buf[i + 1] = over(rgb.1, buf[i + 1]);
     buf[i + 2] = over(rgb.2, buf[i + 2]);
     buf[i + 3] = (out_a * 255.0).round() as u8;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn reference_render(history: &[f64]) -> Vec<u8> {
+        let size = SIZE as usize;
+        let mut rgba = vec![0u8; size * size * 4];
+        let points = plot_points(history, PLOT_L, PLOT_R, PLOT_T, PLOT_B);
+        for y in 0..size {
+            for x in 0..size {
+                let fx = x as f32 + 0.5;
+                let fy = y as f32 + 0.5;
+                let frame = cover(-rbox(
+                    fx, fy, FRAME_MIN, FRAME_MIN, FRAME_MAX, FRAME_MAX, RADIUS,
+                ));
+                if frame <= 0.0 {
+                    continue;
+                }
+                blend(&mut rgba, x, y, (12, 13, 16), frame);
+                let inner = cover(-rbox(
+                    fx,
+                    fy,
+                    PLOT_L - 1.2,
+                    PLOT_T - 1.2,
+                    PLOT_R + 1.2,
+                    PLOT_B + 1.2,
+                    3.2,
+                ));
+                if inner > 0.0 {
+                    blend(&mut rgba, x, y, (8, 9, 12), inner * frame);
+                }
+                let in_plot = (PLOT_L..=PLOT_R).contains(&fx) && (PLOT_T..=PLOT_B + 0.5).contains(&fy);
+                if in_plot {
+                    if let Some((ly, percent)) = sample_at(&points, fx) {
+                        let cover_px = (fy - (ly - 0.9) + 0.5).clamp(0.0, 1.0);
+                        if cover_px > 0.0 {
+                            blend(&mut rgba, x, y, color_for(percent as f64), cover_px);
+                        }
+                    }
+                }
+                let sdf = rbox(fx, fy, FRAME_MIN, FRAME_MIN, FRAME_MAX, FRAME_MAX, RADIUS);
+                let edge = (0.9 - sdf.abs()).clamp(0.0, 1.0);
+                if edge > 0.0 {
+                    blend(&mut rgba, x, y, (46, 48, 56), edge * 0.95);
+                }
+            }
+        }
+        rgba
+    }
+
+    #[test]
+    fn optimized_render_matches_reference_byte_for_byte() {
+        for sample in [
+            vec![],
+            vec![42.0],
+            vec![10.0, 55.0, 85.0, 100.0, 0.0, 62.5],
+        ] {
+            assert_eq!(render_rgba(&sample), reference_render(&sample));
+        }
+    }
 }

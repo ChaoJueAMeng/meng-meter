@@ -19,25 +19,44 @@ struct Stamp {
 }
 
 pub(crate) fn spawn(app: AppHandle) {
-    thread::spawn(move || {
-        let mut nets = Networks::new_with_refreshed_list();
-        let mut last = Instant::now();
-        let _ = prune_current(&app);
-        loop {
-            thread::sleep(INTERVAL);
-            let dt = last.elapsed().as_secs_f64().max(0.05);
-            nets.refresh(true);
-            last = Instant::now();
-            let (enabled, _) = log_prefs(&app);
-            if enabled {
-                let (up, down) = rates(&nets, dt);
-                if let Some(reading) = super::host_reading(&app) {
-                    let _ = append(&app, &reading, up, down);
+    thread::Builder::new()
+        .name("meng-journal".into())
+        .spawn(move || {
+            let mut nets = Networks::new_with_refreshed_list();
+            let mut last = Instant::now();
+            let mut was_enabled = log_prefs(&app).0;
+            let mut last_pruned_day = current_day();
+            let _ = prune_current(&app);
+            loop {
+                thread::sleep(INTERVAL);
+                let (enabled, _) = log_prefs(&app);
+                if enabled {
+                    let dt = last.elapsed().as_secs_f64().max(0.05);
+                    nets.refresh(true);
+                    last = Instant::now();
+                    if was_enabled {
+                        let (up, down) = rates(&nets, dt);
+                        if let Some(reading) = super::host_reading(&app) {
+                            let _ = append(&app, &reading, up, down);
+                        }
+                    }
+                    was_enabled = true;
+                } else {
+                    was_enabled = false;
+                }
+                let today = current_day();
+                if today.is_some() && today != last_pruned_day {
+                    let _ = prune_current(&app);
+                    last_pruned_day = today;
                 }
             }
-            let _ = prune_current(&app);
-        }
-    });
+        })
+        .ok();
+}
+
+fn current_day() -> Option<i32> {
+    let stamp = local_stamp();
+    days_from_civil(stamp.year, stamp.month, stamp.day)
 }
 
 pub(crate) fn prune(app: &AppHandle, keep_days: u16) -> Result<(), String> {

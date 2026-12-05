@@ -9,10 +9,11 @@ use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::window::Color;
 use tauri::{
-    AppHandle, Emitter, LogicalPosition, LogicalSize, Manager, PhysicalPosition, State,
+    AppHandle, Emitter, LogicalPosition, LogicalSize, Manager, PhysicalPosition, RunEvent, State,
     WebviewWindow, Wry,
 };
 
+mod cputemp;
 mod fps;
 mod gpu;
 mod instance;
@@ -54,11 +55,11 @@ struct MeterState {
     sys: Mutex<System>,
     networks: Mutex<Networks>,
     last_net_at: Mutex<Instant>,
-    cpu: Mutex<Option<cputemp::Probe>>,
     drag: Mutex<Option<Drag>>,
     dock: Mutex<Option<Dock>>,
     expanded: Mutex<bool>,
     hover: Mutex<bool>,
+    hover_gen: Mutex<u64>,
     anim_id: Mutex<u64>,
     menu_open: Mutex<bool>,
     settings: Mutex<settings::Settings>,
@@ -75,7 +76,6 @@ struct Stats {
     cpu_c: Option<f64>,
     gpu_c: Option<f64>,
     fps: Option<f64>,
-    refresh_hz: Option<f64>,
 }
 
 #[derive(Serialize, Clone)]
@@ -95,216 +95,38 @@ struct Layout {
 
 #[cfg(windows)]
 mod wininput {
+    #[repr(C)]
+    struct Point {
+        x: i32,
+        y: i32,
+    }
+
     #[link(name = "user32")]
     extern "system" {
         fn GetAsyncKeyState(v_key: i32) -> i16;
+        fn GetCursorPos(point: *mut Point) -> i32;
     }
 
     pub fn left_down() -> bool {
         unsafe { GetAsyncKeyState(0x01) < 0 }
     }
+
+    pub fn cursor_pos() -> Option<(i32, i32)> {
+        let mut pt = Point { x: 0, y: 0 };
+        let ok = unsafe { GetCursorPos(&mut pt) };
+        (ok != 0).then_some((pt.x, pt.y))
+    }
 }
 
-mod cputemp {
-    #[cfg(windows)]
-    mod platform {
-        use std::ffi::OsString;
-        use std::os::windows::ffi::OsStringExt;
-
-        #[link(name = "pdh")]
-        extern "system" {
-            fn PdhOpenQueryW(data_source: *const u16, user_data: usize, query: *mut isize) -> u32;
-            fn PdhAddEnglishCounterW(
-                query: isize,
-                path: *const u16,
-                user_data: usize,
-                counter: *mut isize,
-            ) -> u32;
-            fn PdhCollectQueryData(query: isize) -> u32;
-            fn PdhGetFormattedCounterArrayW(
-                counter: isize,
-                format: u32,
-                buffer_size: *mut u32,
-                item_count: *mut u32,
-                item_buffer: *mut u8,
-            ) -> u32;
-            fn PdhCloseQuery(query: isize) -> u32;
-        }
-
-        const PDH_FMT_DOUBLE: u32 = 0x0000_0200;
-        const PDH_MORE_DATA: u32 = 0x8000_07D2;
-        const PDH_CSTATUS_VALID_DATA: u32 = 0;
-        const PDH_CSTATUS_NEW_DATA: u32 = 1;
-
-        #[repr(C)]
-        struct FmtValue {
-            status: u32,
-            _pad: u32,
-            value: f64,
-        }
-
-        #[repr(C)]
-        struct Item {
-            name: *const u16,
-            value: FmtValue,
-        }
-
-        pub struct Probe {
-            query: isize,
-            counter: isize,
-        }
-
-        impl Drop for Probe {
-            fn drop(&mut self) {
-                unsafe {
-                    PdhCloseQuery(self.query);
-                }
-            }
-        }
-
-        fn wide(text: &str) -> Vec<u16> {
-            text.encode_utf16().chain(std::iter::once(0)).collect()
-        }
-
-        fn read_wide(ptr: *const u16) -> String {
-            if ptr.is_null() {
-                return String::new();
-            }
-            let mut len = 0usize;
-            unsafe {
-                while *ptr.add(len) != 0 && len < 256 {
-                    len += 1;
-                }
-                OsString::from_wide(std::slice::from_raw_parts(ptr, len))
-                    .to_string_lossy()
-                    .into_owned()
-            }
-        }
-
-        fn to_celsius(raw: f64) -> Option<f64> {
-            let deci_kelvin = raw / 10.0 - 273.15;
-            if (5.0..=125.0).contains(&deci_kelvin) {
-                return Some(deci_kelvin);
-            }
-            let kelvin = raw - 273.15;
-            if (5.0..=125.0).contains(&kelvin) {
-                return Some(kelvin);
-            }
-            None
-        }
-
-        fn rank_zone(name: &str) -> u8 {
-            let name = name.to_ascii_lowercase();
-            if name.contains("package")
-                || name.contains("cpu")
-                || name.contains("core")
-                || name.contains("tctl")
-                || name.contains("tdie")
-            {
-                2
-            } else {
-                1
-            }
-        }
-
-        impl Probe {
-            pub fn open() -> Option<Self> {
-                const PATHS: [&str; 2] = [
-                    r"\Thermal Zone Information(*)\High Precision Temperature",
-                    r"\Thermal Zone Information(*)\Temperature",
-                ];
-                unsafe {
-                    let mut query = 0isize;
-                    if PdhOpenQueryW(std::ptr::null(), 0, &mut query) != 0 {
-                        return None;
-                    }
-                    for path in PATHS {
-                        let path = wide(path);
-                        let mut counter = 0isize;
-                        if PdhAddEnglishCounterW(query, path.as_ptr(), 0, &mut counter) == 0 {
-                            let _ = PdhCollectQueryData(query);
-                            return Some(Self { query, counter });
-                        }
-                    }
-                    PdhCloseQuery(query);
-                    None
-                }
-            }
-
-            pub fn celsius(&self) -> Option<f64> {
-                unsafe {
-                    if PdhCollectQueryData(self.query) != 0 {
-                        return None;
-                    }
-                    let mut size = 0u32;
-                    let mut count = 0u32;
-                    let first = PdhGetFormattedCounterArrayW(
-                        self.counter,
-                        PDH_FMT_DOUBLE,
-                        &mut size,
-                        &mut count,
-                        std::ptr::null_mut(),
-                    );
-                    if size == 0 || (first != 0 && first != PDH_MORE_DATA) {
-                        return None;
-                    }
-                    let words = (size as usize).div_ceil(8);
-                    let mut raw = vec![0u64; words.max(1)];
-                    let status = PdhGetFormattedCounterArrayW(
-                        self.counter,
-                        PDH_FMT_DOUBLE,
-                        &mut size,
-                        &mut count,
-                        raw.as_mut_ptr() as *mut u8,
-                    );
-                    if status != 0 || count == 0 {
-                        return None;
-                    }
-                    let items =
-                        std::slice::from_raw_parts(raw.as_ptr() as *const Item, count as usize);
-                    let mut best: Option<(u8, f64)> = None;
-                    for item in items {
-                        if item.value.status != PDH_CSTATUS_VALID_DATA
-                            && item.value.status != PDH_CSTATUS_NEW_DATA
-                        {
-                            continue;
-                        }
-                        let Some(celsius) = to_celsius(item.value.value) else {
-                            continue;
-                        };
-                        let rank = rank_zone(&read_wide(item.name));
-                        let replace = match best {
-                            Some((prev_rank, prev_temp)) => {
-                                rank > prev_rank || (rank == prev_rank && celsius > prev_temp)
-                            }
-                            None => true,
-                        };
-                        if replace {
-                            best = Some((rank, celsius));
-                        }
-                    }
-                    best.map(|(_, celsius)| celsius)
-                }
-            }
-        }
+#[cfg(not(windows))]
+mod wininput {
+    pub fn left_down() -> bool {
+        false
     }
 
-    #[cfg(not(windows))]
-    mod platform {
-        pub struct Probe;
-
-        impl Probe {
-            pub fn open() -> Option<Self> {
-                None
-            }
-
-            pub fn celsius(&self) -> Option<f64> {
-                None
-            }
-        }
+    pub fn cursor_pos() -> Option<(i32, i32)> {
+        None
     }
-
-    pub use platform::Probe;
 }
 
 pub(crate) struct HostReading {
@@ -319,17 +141,10 @@ pub(crate) fn host_reading(app: &AppHandle) -> Option<HostReading> {
         let mut sys = state.sys.lock().ok()?;
         memory_percent(&mut sys)
     };
-    let cpu_c = {
-        let mut cpu = state.cpu.lock().ok()?;
-        if cpu.is_none() {
-            *cpu = cputemp::Probe::open();
-        }
-        cpu.as_ref().and_then(|probe| probe.celsius())
-    };
     Some(HostReading {
         mem_percent,
-        cpu_c,
-        gpu_c: gpu::selected_celsius(),
+        cpu_c: cputemp::sample_now(),
+        gpu_c: gpu::sample_now(),
     })
 }
 
@@ -462,16 +277,40 @@ fn sync_overlay_menus(state: &MeterState) {
     let _ = menus.ball_visible.set_text(visible);
 }
 
+fn sync_samplers(state: &MeterState, settings: &settings::Settings) {
+    if !settings.configured {
+        cputemp::set_active(false);
+        gpu::set_active(false);
+        if let Ok(mut meter) = state.fps.lock() {
+            meter.set_active(false);
+        }
+        return;
+    }
+    let overlay_cpu = settings.overlay_visible && (settings.overlay_cpu || !settings.overlay_locked);
+    let overlay_gpu = settings.overlay_visible && (settings.overlay_gpu || !settings.overlay_locked);
+    let overlay_fps = settings.overlay_visible && (settings.overlay_fps || !settings.overlay_locked);
+
+    cputemp::set_active(settings.floating || settings.taskbar_temp || overlay_cpu);
+    gpu::set_active(settings.taskbar_gpu || overlay_gpu);
+    if let Ok(mut meter) = state.fps.lock() {
+        meter.set_active((settings.floating && settings.show_fps) || overlay_fps);
+    }
+}
+
 fn publish_settings(
     app: &AppHandle,
     state: &MeterState,
     settings: settings::Settings,
 ) -> Result<(), String> {
     settings::save(app, &settings)?;
-    if let Ok(mut guard) = state.settings.lock() {
+    let prev = state.settings.lock().ok().map(|mut guard| {
+        let old = guard.clone();
         *guard = settings.clone();
-    }
-    settings::apply(app, &settings);
+        old
+    });
+    let prev_ref = prev.as_ref().filter(|p| p.configured);
+    settings::apply(app, prev_ref, &settings);
+    sync_samplers(state, &settings);
     sync_overlay_menus(state);
     emit_fps_display(app, settings.show_fps);
     let _ = app.emit("overlay-lock", settings.overlay_locked);
@@ -684,20 +523,17 @@ fn get_stats(state: State<MeterState>) -> Stats {
         up += data.transmitted();
     }
 
-    let cpu_c = {
-        let mut cpu = state.cpu.lock().unwrap();
-        if cpu.is_none() {
-            *cpu = cputemp::Probe::open();
-        }
-        cpu.as_ref().and_then(|probe| probe.celsius())
-    };
+    let cpu_c = cputemp::celsius().or_else(cputemp::sample_now);
 
-    let (fps, refresh_hz) = state
-        .fps
-        .lock()
-        .ok()
-        .map(|meter| (meter.frames_per_sec(), meter.refresh_hz()))
-        .unwrap_or((None, None));
+    let fps = if show_fps(&state) {
+        state
+            .fps
+            .lock()
+            .ok()
+            .and_then(|meter| meter.frames_per_sec())
+    } else {
+        None
+    };
 
     Stats {
         mem_percent,
@@ -706,17 +542,12 @@ fn get_stats(state: State<MeterState>) -> Stats {
         cpu_c,
         gpu_c: gpu::selected_celsius(),
         fps,
-        refresh_hz,
     }
 }
 
 #[tauri::command]
-fn get_cpu_temp(state: State<MeterState>) -> Option<f64> {
-    let mut cpu = state.cpu.lock().unwrap();
-    if cpu.is_none() {
-        *cpu = cputemp::Probe::open();
-    }
-    cpu.as_ref().and_then(|probe| probe.celsius())
+fn get_overlay_stats(state: State<MeterState>) -> OverlayReadout {
+    overlay_readout(&state, true, true, true)
 }
 
 #[tauri::command]
@@ -771,26 +602,45 @@ fn menu_open(state: &MeterState) -> bool {
         .unwrap_or(false)
 }
 
+fn bump_hover_gen(state: &MeterState) -> u64 {
+    if let Ok(mut g) = state.hover_gen.lock() {
+        *g = g.wrapping_add(1);
+        *g
+    } else {
+        0
+    }
+}
+
 fn apply_hover(app: &AppHandle, state: &MeterState, hover: bool) {
     if menu_open(state) {
         if let Ok(mut g) = state.hover.lock() {
             *g = true;
         }
+        bump_hover_gen(state);
         return;
     }
-    if let Ok(mut g) = state.hover.lock() {
+    let prev = state.hover.lock().ok().map(|mut g| {
+        let old = *g;
         *g = hover;
-    }
+        old
+    });
+    let gen = bump_hover_gen(state);
     if state.drag.lock().ok().and_then(|g| *g).is_some() {
         return;
     }
     let docked = state.dock.lock().ok().and_then(|g| *g).is_some();
     if !docked {
-        apply_mode(app, state, true);
+        let is_expanded = state.expanded.lock().ok().map(|g| *g).unwrap_or(true);
+        if !is_expanded {
+            apply_mode(app, state, true);
+        }
         return;
     }
     if hover {
-        apply_mode(app, state, true);
+        let is_expanded = state.expanded.lock().ok().map(|g| *g).unwrap_or(false);
+        if !is_expanded || prev != Some(true) {
+            apply_mode(app, state, true);
+        }
         return;
     }
 
@@ -800,6 +650,9 @@ fn apply_hover(app: &AppHandle, state: &MeterState, hover: bool) {
         let app3 = app2.clone();
         on_main(&app2, move || {
             let st = app3.state::<MeterState>();
+            if st.hover_gen.lock().ok().map(|g| *g) != Some(gen) {
+                return;
+            }
             if st.hover.lock().ok().map(|g| *g).unwrap_or(true) {
                 return;
             }
@@ -818,55 +671,117 @@ fn apply_hover(app: &AppHandle, state: &MeterState, hover: bool) {
     });
 }
 
-fn overlay_readout(state: &MeterState) -> OverlayReadout {
-    let cpu_c = {
-        let mut cpu = state.cpu.lock().unwrap();
-        if cpu.is_none() {
-            *cpu = cputemp::Probe::open();
-        }
-        cpu.as_ref().and_then(|probe| probe.celsius())
-    };
+fn overlay_readout(
+    state: &MeterState,
+    need_cpu: bool,
+    need_gpu: bool,
+    need_fps: bool,
+) -> OverlayReadout {
     OverlayReadout {
-        cpu_c,
-        gpu_c: gpu::selected_celsius(),
-        fps: state
-            .fps
-            .lock()
-            .ok()
-            .and_then(|meter| meter.frames_per_sec()),
+        cpu_c: if need_cpu { cputemp::celsius() } else { None },
+        gpu_c: if need_gpu {
+            gpu::selected_celsius()
+        } else {
+            None
+        },
+        fps: if need_fps {
+            state
+                .fps
+                .lock()
+                .ok()
+                .and_then(|meter| meter.frames_per_sec())
+        } else {
+            None
+        },
     }
 }
 
 fn spawn_overlay_pump(app: AppHandle) {
-    thread::spawn(move || loop {
-        thread::sleep(Duration::from_millis(500));
-        let readout = overlay_readout(&app.state::<MeterState>());
-        let _ = app.emit("overlay-stats", readout);
-    });
+    thread::Builder::new()
+        .name("meng-overlay-pump".into())
+        .spawn(move || loop {
+            thread::sleep(Duration::from_millis(500));
+            let st = app.state::<MeterState>();
+            let (configured, visible, locked, cpu_on, gpu_on, fps_on) = st
+                .settings
+                .lock()
+                .map(|s| {
+                    (
+                        s.configured,
+                        s.overlay_visible,
+                        s.overlay_locked,
+                        s.overlay_cpu,
+                        s.overlay_gpu,
+                        s.overlay_fps,
+                    )
+                })
+                .unwrap_or((false, false, true, false, false, false));
+            if !configured || !visible {
+                continue;
+            }
+            let show_cpu = cpu_on || !locked;
+            let show_gpu = gpu_on || !locked;
+            let show_fps = fps_on || !locked;
+            if !show_cpu && !show_gpu && !show_fps {
+                continue;
+            }
+            let readout = overlay_readout(&st, show_cpu, show_gpu, show_fps);
+            for (shown, label) in [
+                (show_cpu, "overlay-cpu"),
+                (show_gpu, "overlay-gpu"),
+                (show_fps, "overlay-fps"),
+            ] {
+                if shown {
+                    let _ = app.emit_to(label, "overlay-stats", &readout);
+                }
+            }
+        })
+        .ok();
 }
 
 fn spawn_hover_watcher(app: AppHandle) {
-    thread::spawn(move || {
-        thread::sleep(Duration::from_millis(800));
-        loop {
-            thread::sleep(Duration::from_millis(80));
-            let app2 = app.clone();
-            on_main(&app, move || {
-                let Some(win) = main_window(&app2) else {
-                    return;
-                };
-                let st = app2.state::<MeterState>();
+    thread::Builder::new()
+        .name("meng-hover".into())
+        .spawn(move || {
+            thread::sleep(Duration::from_millis(800));
+            loop {
+                let st = app.state::<MeterState>();
+                let floating = st
+                    .settings
+                    .lock()
+                    .ok()
+                    .map(|s| s.configured && s.floating)
+                    .unwrap_or(false);
+                let docked = st.dock.lock().ok().and_then(|g| *g).is_some();
+                if !floating || !docked {
+                    thread::sleep(Duration::from_millis(300));
+                    continue;
+                }
+                thread::sleep(Duration::from_millis(80));
                 if st.drag.lock().ok().and_then(|g| *g).is_some() || menu_open(&st) {
-                    return;
+                    continue;
                 }
-                let inside = cursor_inside(&win, &st);
-                let prev = st.hover.lock().ok().map(|g| *g).unwrap_or(false);
-                if inside != prev {
-                    apply_hover(&app2, &st, inside);
-                }
-            });
-        }
-    });
+                let app2 = app.clone();
+                on_main(&app, move || {
+                    let Some(win) = main_window(&app2) else {
+                        return;
+                    };
+                    let st = app2.state::<MeterState>();
+                    if st.drag.lock().ok().and_then(|g| *g).is_some()
+                        || menu_open(&st)
+                        || st.dock.lock().ok().and_then(|g| *g).is_none()
+                    {
+                        return;
+                    }
+                    let inside = cursor_inside(&win, &st);
+                    let prev = st.hover.lock().ok().map(|g| *g).unwrap_or(false);
+                    if inside != prev {
+                        apply_hover(&app2, &st, inside);
+                    }
+                });
+            }
+        })
+        .ok();
 }
 
 #[tauri::command]
@@ -893,15 +808,19 @@ fn begin_drag(app: AppHandle, state: State<MeterState>) {
     }
 
     let app2 = app.clone();
+    let mut last_cursor = Some((cursor.x as i32, cursor.y as i32));
     thread::spawn(move || {
         loop {
             thread::sleep(Duration::from_millis(8));
-            #[cfg(windows)]
             if !wininput::left_down() {
                 break;
             }
-            #[cfg(not(windows))]
-            break;
+            if let Some(cur) = wininput::cursor_pos() {
+                if last_cursor == Some(cur) {
+                    continue;
+                }
+                last_cursor = Some(cur);
+            }
 
             let app3 = app2.clone();
             on_main(&app2, move || {
@@ -938,28 +857,36 @@ fn tray_tooltip(percent: f64) -> String {
 }
 
 fn spawn_tray_updater(app: AppHandle) {
-    thread::spawn(move || {
-        let mut history = VecDeque::with_capacity(trayicon::SAMPLES);
-        loop {
-            let percent = app
-                .state::<MeterState>()
-                .sys
-                .lock()
-                .ok()
-                .map(|mut sys| memory_percent(&mut sys))
-                .unwrap_or(0.0);
-            if history.len() == trayicon::SAMPLES {
-                history.pop_front();
+    thread::Builder::new()
+        .name("meng-tray".into())
+        .spawn(move || {
+            let mut history = VecDeque::with_capacity(trayicon::SAMPLES);
+            let mut last_tooltip = String::new();
+            loop {
+                let percent = app
+                    .state::<MeterState>()
+                    .sys
+                    .lock()
+                    .ok()
+                    .map(|mut sys| memory_percent(&mut sys))
+                    .unwrap_or(0.0);
+                if history.len() == trayicon::SAMPLES {
+                    history.pop_front();
+                }
+                history.push_back(percent);
+                let samples: Vec<f64> = history.iter().copied().collect();
+                if let Some(tray) = app.tray_by_id(trayicon::ID) {
+                    let _ = tray.set_icon(Some(trayicon::render(&samples)));
+                    let tip = tray_tooltip(percent);
+                    if tip != last_tooltip {
+                        let _ = tray.set_tooltip(Some(tip.clone()));
+                        last_tooltip = tip;
+                    }
+                }
+                thread::sleep(Duration::from_millis(1000));
             }
-            history.push_back(percent);
-            let samples: Vec<f64> = history.iter().copied().collect();
-            if let Some(tray) = app.tray_by_id(trayicon::ID) {
-                let _ = tray.set_icon(Some(trayicon::render(&samples)));
-                let _ = tray.set_tooltip(Some(tray_tooltip(percent)));
-            }
-            thread::sleep(Duration::from_millis(1000));
-        }
-    });
+        })
+        .ok();
 }
 
 #[tauri::command]
@@ -1023,8 +950,13 @@ fn save_settings(
 ) -> Result<settings::Settings, String> {
     settings.configured = true;
     settings.log_keep_days = settings::normalize_keep_days(settings.log_keep_days);
+    let prev = state.settings.lock().ok().map(|g| g.clone());
+    let resize_ball = settings.floating
+        && prev
+            .as_ref()
+            .is_none_or(|p| !p.configured || !p.floating || p.show_fps != settings.show_fps);
     publish_settings(&app, &state, settings.clone())?;
-    if settings.floating {
+    if resize_ball {
         apply_mode(&app, &state, true);
     }
     Ok(settings)
@@ -1113,6 +1045,7 @@ fn set_overlay_locked(
     }
     sync_overlay_menus(&state);
     overlay::apply(&app, &next);
+    sync_samplers(&state, &next);
     let _ = app.emit("overlay-lock", next.overlay_locked);
     Ok(())
 }
@@ -1131,6 +1064,7 @@ fn set_overlay_visible(
     }
     sync_overlay_menus(&state);
     overlay::apply(&app, &next);
+    sync_samplers(&state, &next);
     let _ = app.emit("overlay-visible", next.overlay_visible);
     Ok(())
 }
@@ -1163,6 +1097,7 @@ fn set_overlay_shown(
         *guard = next.clone();
     }
     overlay::apply(&app, &next);
+    sync_samplers(&state, &next);
     let _ = app.emit("overlay-shown", OverlayShown { kind, shown });
     Ok(())
 }
@@ -1197,6 +1132,7 @@ fn show_main_if_enabled(app: &AppHandle, state: &MeterState) {
         apply_mode(app, state, true);
         let _ = win.show();
         let _ = win.set_always_on_top(true);
+        let _ = app.emit_to("main", "floating-visible", true);
     }
 }
 
@@ -1254,25 +1190,25 @@ pub fn run() {
     let mut networks = Networks::new_with_refreshed_list();
     networks.refresh(true);
 
-    tauri::Builder::default()
+    let app = tauri::Builder::default()
         .manage(MeterState {
             sys: Mutex::new(sys),
             networks: Mutex::new(networks),
             last_net_at: Mutex::new(Instant::now()),
-            cpu: Mutex::new(None),
             drag: Mutex::new(None),
             dock: Mutex::new(None),
             expanded: Mutex::new(true),
             hover: Mutex::new(false),
+            hover_gen: Mutex::new(0),
             anim_id: Mutex::new(0),
             menu_open: Mutex::new(false),
             settings: Mutex::new(settings::Settings::default()),
-            fps: Mutex::new(fps::Meter::start()),
+            fps: Mutex::new(fps::Meter::new()),
             menus: Mutex::new(None),
         })
         .invoke_handler(tauri::generate_handler![
             get_stats,
-            get_cpu_temp,
+            get_overlay_stats,
             get_mode,
             begin_drag,
             set_hover,
@@ -1393,6 +1329,7 @@ pub fn run() {
             spawn_hover_watcher(app.handle().clone());
             spawn_overlay_pump(app.handle().clone());
             journal::spawn(app.handle().clone());
+            cputemp::spawn();
             gpu::spawn();
             taskbar::spawn(app.handle().clone());
 
@@ -1402,7 +1339,8 @@ pub fn run() {
                     let (width, height) = expanded_size(&state);
                     let _ = win.set_size(LogicalSize::new(width, height));
                 }
-                settings::apply(app.handle(), &loaded);
+                settings::apply(app.handle(), None, &loaded);
+                sync_samplers(&state, &loaded);
                 if loaded.floating {
                     show_main_if_enabled(app.handle(), &state);
                     maybe_collapse_later(app.handle().clone());
@@ -1412,6 +1350,15 @@ pub fn run() {
             }
             Ok(())
         })
-        .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+        .build(tauri::generate_context!())
+        .expect("error while building tauri application");
+
+    app.run(|handle, event| {
+        if let RunEvent::Exit = event {
+            taskbar::shutdown();
+            if let Ok(mut meter) = handle.state::<MeterState>().fps.lock() {
+                meter.stop();
+            }
+        }
+    });
 }

@@ -1,9 +1,9 @@
 use std::collections::{HashMap, VecDeque};
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 const WINDOW_SECS: f64 = 1.0;
 const STALE_SECS: f64 = 1.5;
@@ -18,79 +18,139 @@ struct Chain {
 
 struct Bridge {
     frames: Mutex<HashMap<Chain, VecDeque<i64>>>,
-    freq: Mutex<i64>,
+    freq: AtomicI64,
     running: AtomicBool,
 }
 
-struct RefreshCache {
-    at: Instant,
-    hz: Option<f64>,
+struct FlusherSignal {
+    lock: Mutex<bool>,
+    cv: Condvar,
 }
 
 pub struct Meter {
     bridge: Arc<Bridge>,
-    refresh: Mutex<RefreshCache>,
-    stop: Arc<AtomicBool>,
+    active: bool,
+    signal: Option<Arc<FlusherSignal>>,
     threads: Vec<JoinHandle<()>>,
 }
 
 impl Meter {
-    pub fn start() -> Self {
-        let bridge = Arc::new(Bridge {
-            frames: Mutex::new(HashMap::new()),
-            freq: Mutex::new(0),
-            running: AtomicBool::new(false),
-        });
-        let stop = Arc::new(AtomicBool::new(false));
-        let raw = Arc::as_ptr(&bridge) as usize;
-        let held = Arc::clone(&bridge);
-        let etw = thread::spawn(move || {
-            let _held = held;
-            unsafe { fps_run(on_ready, on_present, raw as *mut c_void) };
-        });
-        let stop_s = Arc::clone(&stop);
-        let flusher = thread::spawn(move || {
-            while !stop_s.load(Ordering::Relaxed) {
-                thread::sleep(Duration::from_millis(200));
-                unsafe { fps_flush() };
-            }
-        });
+    pub fn new() -> Self {
         Self {
-            bridge,
-            refresh: Mutex::new(RefreshCache {
-                at: Instant::now() - Duration::from_secs(60),
-                hz: None,
+            bridge: Arc::new(Bridge {
+                frames: Mutex::new(HashMap::new()),
+                freq: AtomicI64::new(0),
+                running: AtomicBool::new(false),
             }),
-            stop,
-            threads: vec![etw, flusher],
+            active: false,
+            signal: None,
+            threads: Vec::new(),
+        }
+    }
+
+    pub fn set_active(&mut self, active: bool) {
+        if active == self.active {
+            return;
+        }
+        if active {
+            self.start_inner();
+        } else {
+            self.stop();
+        }
+    }
+
+    fn start_inner(&mut self) {
+        self.bridge.running.store(false, Ordering::Release);
+        if let Ok(mut frames) = self.bridge.frames.lock() {
+            frames.clear();
+        }
+        let signal = Arc::new(FlusherSignal {
+            lock: Mutex::new(false),
+            cv: Condvar::new(),
+        });
+        let raw = Arc::as_ptr(&self.bridge) as usize;
+        let held = Arc::clone(&self.bridge);
+        let etw = thread::Builder::new()
+            .name("meng-fps-etw".into())
+            .spawn(move || {
+                let _held = held;
+                unsafe { fps_run(on_ready, on_present, raw as *mut c_void) };
+            })
+            .ok();
+        let sig = Arc::clone(&signal);
+        let flusher = thread::Builder::new()
+            .name("meng-fps-flush".into())
+            .spawn(move || {
+                let Ok(mut guard) = sig.lock.lock() else {
+                    return;
+                };
+                loop {
+                    if *guard {
+                        break;
+                    }
+                    let (next_guard, _) = match sig
+                        .cv
+                        .wait_timeout(guard, Duration::from_millis(200))
+                    {
+                        Ok(pair) => pair,
+                        Err(_) => break,
+                    };
+                    guard = next_guard;
+                    if *guard {
+                        break;
+                    }
+                    drop(guard);
+                    unsafe { fps_flush() };
+                    guard = match sig.lock.lock() {
+                        Ok(g) => g,
+                        Err(_) => break,
+                    };
+                }
+            })
+            .ok();
+        self.signal = Some(signal);
+        self.threads.clear();
+        if let Some(t) = etw {
+            self.threads.push(t);
+        }
+        if let Some(t) = flusher {
+            self.threads.push(t);
+        }
+        self.active = true;
+    }
+
+    pub fn stop(&mut self) {
+        if !self.active && self.threads.is_empty() {
+            return;
+        }
+        self.active = false;
+        self.bridge.running.store(false, Ordering::Release);
+        if let Some(sig) = self.signal.take() {
+            if let Ok(mut guard) = sig.lock.lock() {
+                *guard = true;
+                sig.cv.notify_all();
+            }
+        }
+        unsafe { fps_stop() };
+        for thread in self.threads.drain(..) {
+            let _ = thread.join();
+        }
+        if let Ok(mut frames) = self.bridge.frames.lock() {
+            frames.clear();
         }
     }
 
     pub fn frames_per_sec(&self) -> Option<f64> {
-        if !self.bridge.running.load(Ordering::Acquire) {
+        if !self.active || !self.bridge.running.load(Ordering::Acquire) {
             return None;
         }
         Some(best_fps(&self.bridge))
-    }
-
-    pub fn refresh_hz(&self) -> Option<f64> {
-        let mut cache = self.refresh.lock().ok()?;
-        if cache.at.elapsed() < Duration::from_secs(5) {
-            return cache.hz;
-        }
-        cache.at = Instant::now();
-        cache.hz = read_refresh();
-        cache.hz
     }
 }
 
 impl Drop for Meter {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
-        unsafe { fps_stop() };
-        for thread in self.threads.drain(..) {
-            let _ = thread.join();
-        }
+        self.stop();
     }
 }
 
@@ -110,7 +170,7 @@ fn qpc_freq() -> i64 {
 }
 
 fn best_fps(bridge: &Bridge) -> f64 {
-    let freq = bridge.freq.lock().ok().map(|g| *g).unwrap_or(0);
+    let freq = bridge.freq.load(Ordering::Acquire);
     if freq <= 0 {
         return 0.0;
     }
@@ -120,10 +180,14 @@ fn best_fps(bridge: &Bridge) -> f64 {
     let Ok(mut frames) = bridge.frames.lock() else {
         return 0.0;
     };
+    compute_best_fps(&mut frames, now, freq)
+}
+
+fn compute_best_fps(frames: &mut HashMap<Chain, VecDeque<i64>>, now: i64, freq: i64) -> f64 {
     let window = (WINDOW_SECS * freq as f64) as i64;
     let stale = (STALE_SECS * freq as f64) as i64;
-    let mut by_pid: HashMap<u32, f64> = HashMap::new();
-    frames.retain(|chain, times| {
+    let mut max_fps = 0.0_f64;
+    frames.retain(|_, times| {
         while times.front().is_some_and(|t| now - *t > stale + window) {
             times.pop_front();
         }
@@ -131,18 +195,12 @@ fn best_fps(bridge: &Bridge) -> f64 {
             return false;
         }
         let fps = fps_of(times, now, freq, window, stale);
-        if fps > 0.0 {
-            let entry = by_pid.entry(chain.pid).or_insert(0.0);
-            if fps > *entry {
-                *entry = fps;
-            }
+        if fps > max_fps && fps <= MAX_FPS {
+            max_fps = fps;
         }
         true
     });
-    by_pid
-        .into_values()
-        .filter(|fps| *fps > 0.0 && *fps <= MAX_FPS)
-        .fold(0.0_f64, f64::max)
+    max_fps
 }
 
 fn fps_of(times: &VecDeque<i64>, now: i64, freq: i64, window: i64, stale: i64) -> f64 {
@@ -177,9 +235,7 @@ extern "C" fn on_ready(user: *mut c_void) {
         return;
     }
     let bridge = unsafe { &*(user as *const Bridge) };
-    if let Ok(mut freq) = bridge.freq.lock() {
-        *freq = qpc_freq();
-    }
+    bridge.freq.store(qpc_freq(), Ordering::Release);
     bridge.running.store(true, Ordering::Release);
 }
 
@@ -201,31 +257,10 @@ extern "C" fn on_present(pid: u32, swap: u64, qpc: i64, user: *mut c_void) {
     }
 }
 
-fn read_refresh() -> Option<f64> {
-    let mut info = [0u8; 292];
-    info[..4].copy_from_slice(&292u32.to_ne_bytes());
-    let hr = unsafe { DwmGetCompositionTimingInfo(0, info.as_mut_ptr()) };
-    if hr < 0 {
-        return None;
-    }
-    let num = u32::from_ne_bytes(info[4..8].try_into().ok()?);
-    let den = u32::from_ne_bytes(info[8..12].try_into().ok()?);
-    if den == 0 {
-        return None;
-    }
-    let hz = num as f64 / den as f64;
-    (30.0..=1000.0).contains(&hz).then_some(hz)
-}
-
 #[link(name = "kernel32")]
 extern "system" {
     fn QueryPerformanceCounter(value: *mut i64) -> i32;
     fn QueryPerformanceFrequency(value: *mut i64) -> i32;
-}
-
-#[link(name = "dwmapi")]
-extern "system" {
-    fn DwmGetCompositionTimingInfo(hwnd: isize, info: *mut u8) -> i32;
 }
 
 extern "C" {
@@ -236,4 +271,40 @@ extern "C" {
     ) -> i32;
     fn fps_stop();
     fn fps_flush();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{compute_best_fps, Chain};
+    use std::collections::{HashMap, VecDeque};
+
+    #[test]
+    fn compute_best_fps_picks_highest_valid_and_prunes_stale() {
+        let freq = 10_000_000i64;
+        let now = 100 * freq;
+        let mut frames = HashMap::new();
+
+        // 60 FPS swapchain
+        let mut chain60 = VecDeque::new();
+        for i in 0..=60 {
+            chain60.push_back(now - freq + i * (freq / 60));
+        }
+        frames.insert(Chain { pid: 100, swap: 1 }, chain60);
+
+        // Outlier > MAX_FPS (2000 FPS) should be ignored
+        let mut chain_wild = VecDeque::new();
+        chain_wild.push_back(now - freq / 2000);
+        chain_wild.push_back(now);
+        frames.insert(Chain { pid: 100, swap: 2 }, chain_wild);
+
+        // Stale chain (> 2.5s old) should be pruned
+        let mut stale = VecDeque::new();
+        stale.push_back(now - 5 * freq);
+        stale.push_back(now - 4 * freq);
+        frames.insert(Chain { pid: 200, swap: 1 }, stale);
+
+        let best = compute_best_fps(&mut frames, now, freq);
+        assert!((best - 60.0).abs() < 1.0, "got {best}");
+        assert!(!frames.contains_key(&Chain { pid: 200, swap: 1 }));
+    }
 }
