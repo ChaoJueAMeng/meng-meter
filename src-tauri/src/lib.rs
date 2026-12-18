@@ -22,6 +22,7 @@ mod overlay;
 mod settings;
 mod taskbar;
 mod trayicon;
+mod windows;
 
 const NO_FPS_W: f64 = 198.0;
 const FPS_W: f64 = 227.0;
@@ -942,10 +943,9 @@ fn get_settings(state: State<MeterState>) -> settings::Settings {
     state.settings.lock().map(|g| g.clone()).unwrap_or_default()
 }
 
-#[tauri::command]
-fn save_settings(
-    app: AppHandle,
-    state: State<MeterState>,
+fn apply_save_settings(
+    app: &AppHandle,
+    state: &MeterState,
     mut settings: settings::Settings,
 ) -> Result<settings::Settings, String> {
     settings.configured = true;
@@ -955,28 +955,43 @@ fn save_settings(
         && prev
             .as_ref()
             .is_none_or(|p| !p.configured || !p.floating || p.show_fps != settings.show_fps);
-    publish_settings(&app, &state, settings.clone())?;
+    publish_settings(app, state, settings.clone())?;
     if resize_ball {
-        apply_mode(&app, &state, true);
+        apply_mode(app, state, true);
     }
     Ok(settings)
 }
 
 #[tauri::command]
-fn close_settings(app: AppHandle, state: State<MeterState>) {
-    if let Some(win) = app.get_webview_window("settings") {
-        let _ = win.hide();
-    }
-    let floating = state
-        .settings
-        .lock()
-        .ok()
-        .map(|settings| settings.floating)
-        .unwrap_or(false);
-    if floating {
-        apply_mode(&app, &state, true);
-        maybe_collapse_later(app.clone());
-    }
+async fn save_settings(
+    app: AppHandle,
+    settings: settings::Settings,
+) -> Result<settings::Settings, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<MeterState>();
+        apply_save_settings(&app, &state, settings)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn close_settings(app: AppHandle) {
+    let _ = tauri::async_runtime::spawn_blocking(move || {
+        windows::release(&app, "settings");
+        let state = app.state::<MeterState>();
+        let floating = state
+            .settings
+            .lock()
+            .ok()
+            .map(|settings| settings.floating)
+            .unwrap_or(false);
+        if floating {
+            apply_mode(&app, &state, true);
+            maybe_collapse_later(app.clone());
+        }
+    })
+    .await;
 }
 
 #[tauri::command]
@@ -1031,42 +1046,60 @@ fn overlay_begin_resize(app: AppHandle, kind: String, corner: String) {
     overlay::begin_resize(app, kind, corner);
 }
 
-#[tauri::command]
-fn set_overlay_locked(
-    app: AppHandle,
-    state: State<MeterState>,
+fn apply_overlay_locked(
+    app: &AppHandle,
+    state: &MeterState,
     locked: bool,
 ) -> Result<(), String> {
     let mut next = state.settings.lock().map(|g| g.clone()).unwrap_or_default();
     next.overlay_locked = locked;
-    settings::save(&app, &next)?;
+    settings::save(app, &next)?;
     if let Ok(mut guard) = state.settings.lock() {
         *guard = next.clone();
     }
-    sync_overlay_menus(&state);
-    overlay::apply(&app, &next);
-    sync_samplers(&state, &next);
+    sync_overlay_menus(state);
+    overlay::apply(app, &next);
+    sync_samplers(state, &next);
     let _ = app.emit("overlay-lock", next.overlay_locked);
     Ok(())
 }
 
 #[tauri::command]
-fn set_overlay_visible(
-    app: AppHandle,
-    state: State<MeterState>,
+async fn set_overlay_locked(app: AppHandle, locked: bool) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<MeterState>();
+        apply_overlay_locked(&app, &state, locked)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+fn apply_overlay_visible(
+    app: &AppHandle,
+    state: &MeterState,
     visible: bool,
 ) -> Result<(), String> {
     let mut next = state.settings.lock().map(|g| g.clone()).unwrap_or_default();
     next.overlay_visible = visible;
-    settings::save(&app, &next)?;
+    settings::save(app, &next)?;
     if let Ok(mut guard) = state.settings.lock() {
         *guard = next.clone();
     }
-    sync_overlay_menus(&state);
-    overlay::apply(&app, &next);
-    sync_samplers(&state, &next);
+    sync_overlay_menus(state);
+    overlay::apply(app, &next);
+    sync_samplers(state, &next);
     let _ = app.emit("overlay-visible", next.overlay_visible);
     Ok(())
+}
+
+#[tauri::command]
+async fn set_overlay_visible(app: AppHandle, visible: bool) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<MeterState>();
+        apply_overlay_visible(&app, &state, visible)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[derive(Clone, serde::Serialize)]
@@ -1076,10 +1109,9 @@ struct OverlayShown {
     shown: bool,
 }
 
-#[tauri::command]
-fn set_overlay_shown(
-    app: AppHandle,
-    state: State<MeterState>,
+fn apply_overlay_shown(
+    app: &AppHandle,
+    state: &MeterState,
     kind: String,
     shown: bool,
 ) -> Result<(), String> {
@@ -1092,48 +1124,80 @@ fn set_overlay_shown(
         "fps" => next.overlay_fps = shown,
         _ => next.overlay_cpu = shown,
     }
-    settings::save(&app, &next)?;
+    settings::save(app, &next)?;
     if let Ok(mut guard) = state.settings.lock() {
         *guard = next.clone();
     }
-    overlay::apply(&app, &next);
-    sync_samplers(&state, &next);
+    overlay::apply(app, &next);
+    sync_samplers(state, &next);
     let _ = app.emit("overlay-shown", OverlayShown { kind, shown });
     Ok(())
 }
 
-fn open_settings(app: &AppHandle) {
-    if let Some(win) = app.get_webview_window("settings") {
-        let _ = win.show();
-        let _ = win.unminimize();
-        let _ = win.set_focus();
-    }
+#[tauri::command]
+async fn set_overlay_shown(app: AppHandle, kind: String, shown: bool) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<MeterState>();
+        apply_overlay_shown(&app, &state, kind, shown)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
-fn show_main_if_enabled(app: &AppHandle, state: &MeterState) {
-    let settings = state
-        .settings
-        .lock()
-        .ok()
-        .map(|g| g.clone())
-        .unwrap_or_default();
-    if !settings.configured {
-        open_settings(app);
+fn open_settings(app: &AppHandle) {
+    let Some((win, created)) = windows::ensure(app, "settings") else {
         return;
+    };
+    if created {
+        bind_settings_window(app, &win);
     }
-    if !settings.floating {
-        if let Some(win) = main_window(app) {
-            let _ = win.hide();
+    let _ = win.show();
+    let _ = win.unminimize();
+    let _ = win.set_focus();
+}
+
+fn open_settings_async(app: AppHandle) {
+    thread::spawn(move || open_settings(&app));
+}
+
+pub(crate) fn apply_floating(app: &AppHandle, enabled: bool) {
+    let state = app.state::<MeterState>();
+    if !enabled {
+        bump_anim(&state);
+        bump_hover_gen(&state);
+        if let Ok(mut g) = state.drag.lock() {
+            *g = None;
         }
+        if let Ok(mut g) = state.hover.lock() {
+            *g = false;
+        }
+        if let Ok(mut g) = state.menu_open.lock() {
+            *g = false;
+        }
+        windows::release(app, "main");
         return;
     }
-    if let Some(win) = main_window(app) {
-        let _ = win.set_background_color(Some(Color(0, 0, 0, 0)));
-        apply_mode(app, state, true);
-        let _ = win.show();
-        let _ = win.set_always_on_top(true);
-        let _ = app.emit_to("main", "floating-visible", true);
+    let Some((win, created)) = windows::ensure(app, "main") else {
+        return;
+    };
+    if created {
+        if let Some(layout) = load_layout(app) {
+            if let Ok(mut g) = state.dock.lock() {
+                *g = match layout.dock.as_deref() {
+                    Some("left") => Some(Dock::Left),
+                    Some("right") => Some(Dock::Right),
+                    _ => None,
+                };
+            }
+            let _ = win.set_position(PhysicalPosition::new(layout.x, layout.y));
+        }
+        let (width, height) = expanded_size(&state);
+        let _ = win.set_size(LogicalSize::new(width, height));
     }
+    let _ = win.set_background_color(Some(Color(0, 0, 0, 0)));
+    let _ = win.show();
+    let _ = win.set_always_on_top(true);
+    let _ = app.emit_to("main", "floating-visible", true);
 }
 
 fn maybe_collapse_later(app: AppHandle) {
@@ -1156,14 +1220,10 @@ fn maybe_collapse_later(app: AppHandle) {
     });
 }
 
-fn bind_settings_window(app: &AppHandle) {
-    let Some(win) = app.get_webview_window("settings") else {
-        return;
-    };
+fn bind_settings_window(app: &AppHandle, win: &WebviewWindow) {
     let handle = app.clone();
     win.on_window_event(move |event| {
         if let tauri::WindowEvent::CloseRequested { api, .. } = event {
-            api.prevent_close();
             let configured = handle
                 .state::<MeterState>()
                 .settings
@@ -1172,12 +1232,11 @@ fn bind_settings_window(app: &AppHandle) {
                 .map(|g| g.configured)
                 .unwrap_or(false);
             if !configured {
+                api.prevent_close();
                 handle.exit(0);
                 return;
             }
-            if let Some(win) = handle.get_webview_window("settings") {
-                let _ = win.hide();
-            }
+            windows::mark_closing("settings");
         }
     });
 }
@@ -1277,18 +1336,18 @@ pub fn run() {
                         ..
                     } = event
                     {
-                        open_settings(tray.app_handle());
+                        open_settings_async(tray.app_handle().clone());
                     }
                 })
                 .on_menu_event(|app, event| match event.id.as_ref() {
                     "quit" => app.exit(0),
-                    "settings" => open_settings(app),
+                    "settings" => open_settings_async(app.clone()),
                     "overlay-lock" => {
                         let handle = app.clone();
                         thread::spawn(move || {
                             let st = handle.state::<MeterState>();
                             let locked = overlay_locked(&st);
-                            let _ = set_overlay_locked(handle.clone(), st, !locked);
+                            let _ = apply_overlay_locked(&handle, &st, !locked);
                         });
                     }
                     "overlay-visible" => {
@@ -1296,20 +1355,16 @@ pub fn run() {
                         thread::spawn(move || {
                             let st = handle.state::<MeterState>();
                             let visible = overlay_visible(&st);
-                            let _ = set_overlay_visible(handle.clone(), st, !visible);
+                            let _ = apply_overlay_visible(&handle, &st, !visible);
                         });
                     }
                     _ => {}
                 })
                 .build(app);
             spawn_tray_updater(app.handle().clone());
-            bind_settings_window(app.handle());
             let focus_app = app.handle().clone();
             instance::listen(move || {
-                let app2 = focus_app.clone();
-                on_main(&focus_app, move || {
-                    open_settings(&app2);
-                });
+                open_settings(&focus_app);
             });
 
             let state = app.state::<MeterState>();
@@ -1321,9 +1376,6 @@ pub fn run() {
                         _ => None,
                     };
                 }
-                if let Some(win) = main_window(app.handle()) {
-                    let _ = win.set_position(PhysicalPosition::new(layout.x, layout.y));
-                }
             }
 
             spawn_hover_watcher(app.handle().clone());
@@ -1334,15 +1386,11 @@ pub fn run() {
             taskbar::spawn(app.handle().clone());
 
             if loaded.configured {
-                emit_fps_display(app.handle(), loaded.show_fps);
-                if let Some(win) = main_window(app.handle()) {
-                    let (width, height) = expanded_size(&state);
-                    let _ = win.set_size(LogicalSize::new(width, height));
-                }
                 settings::apply(app.handle(), None, &loaded);
                 sync_samplers(&state, &loaded);
                 if loaded.floating {
-                    show_main_if_enabled(app.handle(), &state);
+                    emit_fps_display(app.handle(), loaded.show_fps);
+                    apply_mode(app.handle(), &state, true);
                     maybe_collapse_later(app.handle().clone());
                 }
             } else {
@@ -1353,12 +1401,25 @@ pub fn run() {
         .build(tauri::generate_context!())
         .expect("error while building tauri application");
 
-    app.run(|handle, event| {
-        if let RunEvent::Exit = event {
+    app.run(|handle, event| match event {
+        RunEvent::ExitRequested {
+            code: None, api, ..
+        } => {
+            api.prevent_exit();
+        }
+        RunEvent::WindowEvent {
+            label,
+            event: tauri::WindowEvent::Destroyed,
+            ..
+        } => {
+            windows::on_destroyed(&label);
+        }
+        RunEvent::Exit => {
             taskbar::shutdown();
             if let Ok(mut meter) = handle.state::<MeterState>().fps.lock() {
                 meter.stop();
             }
         }
+        _ => {}
     });
 }

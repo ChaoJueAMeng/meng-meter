@@ -323,7 +323,14 @@ fn place(
     locked: bool,
     present: bool,
 ) {
-    let Some(win) = window(app, kind) else {
+    let Some(label) = window_label(kind) else {
+        return;
+    };
+    if !on_screen(visible, locked, present) {
+        crate::windows::release(app, label);
+        return;
+    }
+    let Some((win, created)) = crate::windows::ensure(app, label) else {
         return;
     };
     let scale = win.scale_factor().unwrap_or(1.0).max(0.01);
@@ -332,17 +339,15 @@ fn place(
     let (bx, by) = clamp_box_to_screen(&win, geom.x, geom.y, box_w, box_h, false);
     let (x, y) = outer_origin(bx, by, geom.w, scale, locked);
     let (w, h) = outer_size(geom.w, geom.h, locked);
-    sync_page(&win, kind, locked, visible, geom);
+    if !created {
+        sync_page(&win, kind, locked, visible, geom);
+    }
     let _ = win.set_ignore_cursor_events(locked || !present);
     let _ = win.set_size(LogicalSize::new(w, h));
     let _ = win.set_position(PhysicalPosition::new(x, y));
-    if on_screen(visible, locked, present) {
-        let _ = win.set_background_color(Some(Color(0, 0, 0, 0)));
-        let _ = win.show();
-        let _ = win.set_always_on_top(true);
-    } else {
-        let _ = win.hide();
-    }
+    let _ = win.set_background_color(Some(Color(0, 0, 0, 0)));
+    let _ = win.show();
+    let _ = win.set_always_on_top(true);
 }
 
 fn sync_page(win: &WebviewWindow, kind: &str, locked: bool, shown: bool, geom: &OverlayGeom) {
@@ -362,13 +367,13 @@ fn sync_page(win: &WebviewWindow, kind: &str, locked: bool, shown: bool, geom: &
 }
 
 fn place_lock_button(app: &AppHandle, locked: bool) {
-    let Some(win) = app.get_webview_window("layout-lock") else {
-        return;
-    };
     if locked {
-        let _ = win.hide();
+        crate::windows::release(app, "layout-lock");
         return;
     }
+    let Some((win, _created)) = crate::windows::ensure(app, "layout-lock") else {
+        return;
+    };
     let monitor = app.primary_monitor().ok().flatten();
     let scale = monitor
         .as_ref()

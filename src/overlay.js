@@ -73,6 +73,7 @@ async function boot() {
     await new Promise((r) => setTimeout(r, 20));
   }
   const kind = kindOf();
+  document.documentElement.dataset.kind = kind;
   const { invoke } = api().core;
   const { listen } = api().event;
   document.getElementById("caption").textContent = caption(kind);
@@ -91,6 +92,12 @@ async function boot() {
       document.documentElement.dataset.locked = state.locked ? "on" : "off";
       setShown(state.shown !== false, false);
       applyStyle(state.color || "#ffffff", Number(state.opacity) || 0.92);
+      if (Number.isFinite(Number(state.w))) {
+        document.documentElement.style.setProperty("--box-w", `${state.w}px`);
+      }
+      if (Number.isFinite(Number(state.h))) {
+        document.documentElement.style.setProperty("--box-h", `${state.h}px`);
+      }
     }
   } catch (err) {
     console.error(err);

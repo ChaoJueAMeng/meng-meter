@@ -1,7 +1,6 @@
 use serde::{Deserialize, Serialize};
 use std::fs;
-use tauri::window::Color;
-use tauri::{AppHandle, Emitter, Manager};
+use tauri::{AppHandle, Manager};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -104,7 +103,7 @@ pub fn apply(app: &AppHandle, prev: Option<&Settings>, settings: &Settings) {
         let _ = set_autostart(settings.autostart);
     }
     if prev.is_none_or(|p| p.floating != settings.floating) {
-        apply_floating(app, settings.floating);
+        crate::apply_floating(app, settings.floating);
     }
     if prev.is_none_or(|p| p.gpu_id != settings.gpu_id) {
         crate::gpu::set_prefer(settings.gpu_id.clone());
@@ -126,20 +125,6 @@ pub fn apply(app: &AppHandle, prev: Option<&Settings>, settings: &Settings) {
     if prev.is_none_or(|p| p.log_keep_days != settings.log_keep_days) {
         let _ = crate::journal::prune(app, settings.log_keep_days);
     }
-}
-
-fn apply_floating(app: &AppHandle, enabled: bool) {
-    let Some(win) = app.get_webview_window("main") else {
-        return;
-    };
-    if enabled {
-        let _ = win.set_background_color(Some(Color(0, 0, 0, 0)));
-        let _ = win.show();
-        let _ = win.set_always_on_top(true);
-    } else {
-        let _ = win.hide();
-    }
-    let _ = app.emit_to("main", "floating-visible", enabled);
 }
 
 pub fn set_autostart(enable: bool) -> Result<(), String> {
