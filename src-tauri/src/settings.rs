@@ -43,11 +43,12 @@ fn keep_week() -> u16 {
     7
 }
 
+pub(crate) const KEEP_FOREVER: u16 = 0;
+
 pub(crate) fn normalize_keep_days(days: u16) -> u16 {
-    if days == 30 {
-        30
-    } else {
-        7
+    match days {
+        KEEP_FOREVER | 7 | 30 | 365 => days,
+        _ => 7,
     }
 }
 
@@ -222,5 +223,20 @@ mod autostart {
         ) -> i32;
         fn RegDeleteValueW(key: isize, value_name: *const u16) -> i32;
         fn RegCloseKey(key: isize) -> i32;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keep_days_normalization_supports_week_month_year_forever() {
+        assert_eq!(normalize_keep_days(0), KEEP_FOREVER);
+        assert_eq!(normalize_keep_days(7), 7);
+        assert_eq!(normalize_keep_days(30), 30);
+        assert_eq!(normalize_keep_days(365), 365);
+        assert_eq!(normalize_keep_days(14), 7);
+        assert_eq!(normalize_keep_days(999), 7);
     }
 }

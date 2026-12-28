@@ -2,6 +2,12 @@ function api() {
   return window.__TAURI__;
 }
 
+function normalizeKeepDays(value) {
+  if (value === null || value === undefined || value === "") return 7;
+  const days = Number(value);
+  return days === 0 || days === 30 || days === 365 ? days : 7;
+}
+
 function readForm() {
   return {
     configured: true,
@@ -17,7 +23,7 @@ function readForm() {
     overlayGpu: document.getElementById("overlayGpu").checked,
     overlayFps: document.getElementById("overlayFps").checked,
     logEnabled: document.getElementById("logEnabled").checked,
-    logKeepDays: Number(document.getElementById("logKeepDays").value) === 30 ? 30 : 7,
+    logKeepDays: normalizeKeepDays(document.getElementById("logKeepDays").value),
   };
 }
 
@@ -63,8 +69,13 @@ function syncDependent() {
   const logOn = document.getElementById("logEnabled").checked;
   const keep = document.getElementById("logKeepDays");
   const keepRow = document.getElementById("logKeepRow");
+  const keepHint = document.getElementById("logKeepHint");
   keep.disabled = !logOn;
   keepRow.classList.toggle("is-disabled", !logOn);
+  if (keepHint) {
+    keepHint.textContent =
+      normalizeKeepDays(keep.value) === 0 ? "永久保留，不自动删除" : "过期日志自动删除";
+  }
 }
 
 function fillForm(settings, gpus) {
@@ -79,7 +90,7 @@ function fillForm(settings, gpus) {
   document.getElementById("overlayLocked").checked = settings.overlayLocked !== false;
   document.getElementById("overlayVisible").checked = settings.overlayVisible !== false;
   document.getElementById("logEnabled").checked = settings.logEnabled !== false;
-  document.getElementById("logKeepDays").value = Number(settings.logKeepDays) === 30 ? "30" : "7";
+  document.getElementById("logKeepDays").value = String(normalizeKeepDays(settings.logKeepDays));
   fillGpus(gpus, settings.gpuId || "");
   setHero(Boolean(settings.configured));
   syncDependent();
@@ -225,4 +236,5 @@ async function boot() {
 syncDependent();
 document.getElementById("floating").addEventListener("change", syncDependent);
 document.getElementById("logEnabled").addEventListener("change", syncDependent);
+document.getElementById("logKeepDays").addEventListener("change", syncDependent);
 boot();

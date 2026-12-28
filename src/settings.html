@@ -123,11 +123,13 @@
             <div class="row" id="logKeepRow">
               <span class="copy">
                 <strong>保留时间</strong>
-                <small>过期日志自动删除</small>
+                <small id="logKeepHint">过期日志自动删除</small>
               </span>
               <select id="logKeepDays" aria-label="保留时间">
                 <option value="7" selected>近 7 天</option>
                 <option value="30">近一个月</option>
+                <option value="365">近一年</option>
+                <option value="0">永久</option>
               </select>
             </div>
             <div class="log-actions">

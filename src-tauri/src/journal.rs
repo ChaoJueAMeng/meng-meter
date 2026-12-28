@@ -1,3 +1,4 @@
+use crate::xlsx::{self, Row, Stamp};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -7,15 +8,50 @@ use sysinfo::Networks;
 use tauri::{AppHandle, Manager};
 
 const INTERVAL: Duration = Duration::from_secs(60);
-const HEADER: &str = "时间,内存占用%,上行B/s,下行B/s,CPU温度,显卡温度\r\n";
+const MAX_PENDING_ROWS: usize = 2_880;
 
-struct Stamp {
-    year: i32,
-    month: u32,
-    day: u32,
-    hour: u32,
-    minute: u32,
-    second: u32,
+#[derive(Default)]
+struct PendingLog {
+    date: Option<(i32, u32, u32)>,
+    rows: Vec<Row>,
+}
+
+impl PendingLog {
+    fn is_empty(&self) -> bool {
+        self.rows.is_empty()
+    }
+
+    fn record(&mut self, dir: &Path, row: Row) -> Result<(), String> {
+        let date = (row.stamp.year, row.stamp.month, row.stamp.day);
+        if let Some(prev) = self.date {
+            if prev != date {
+                if !self.rows.is_empty() {
+                    let _ = flush_day(dir, prev, &self.rows);
+                    self.rows.clear();
+                }
+                self.date = Some(date);
+            }
+        } else {
+            self.date = Some(date);
+        }
+        if self.rows.len() >= MAX_PENDING_ROWS {
+            self.rows.remove(0);
+        }
+        self.rows.push(row);
+        self.flush(dir)
+    }
+
+    fn flush(&mut self, dir: &Path) -> Result<(), String> {
+        let Some(date) = self.date else {
+            return Ok(());
+        };
+        if self.rows.is_empty() {
+            return Ok(());
+        }
+        flush_day(dir, date, &self.rows)?;
+        self.rows.clear();
+        Ok(())
+    }
 }
 
 pub(crate) fn spawn(app: AppHandle) {
@@ -26,6 +62,7 @@ pub(crate) fn spawn(app: AppHandle) {
             let mut last = Instant::now();
             let mut was_enabled = log_prefs(&app).0;
             let mut last_pruned_day = current_day();
+            let mut pending = PendingLog::default();
             let _ = prune_current(&app);
             loop {
                 thread::sleep(INTERVAL);
@@ -37,11 +74,23 @@ pub(crate) fn spawn(app: AppHandle) {
                     if was_enabled {
                         let (up, down) = rates(&nets, dt);
                         if let Some(reading) = super::host_reading(&app) {
-                            let _ = append(&app, &reading, up, down);
+                            if let Ok(dir) = log_dir(&app) {
+                                let row = make_row(local_stamp(), &reading, up, down);
+                                let _ = pending.record(&dir, row);
+                            }
+                        }
+                    } else if !pending.is_empty() {
+                        if let Ok(dir) = log_dir(&app) {
+                            let _ = pending.flush(&dir);
                         }
                     }
                     was_enabled = true;
                 } else {
+                    if !pending.is_empty() {
+                        if let Ok(dir) = log_dir(&app) {
+                            let _ = pending.flush(&dir);
+                        }
+                    }
                     was_enabled = false;
                 }
                 let today = current_day();
@@ -60,10 +109,20 @@ fn current_day() -> Option<i32> {
 }
 
 pub(crate) fn prune(app: &AppHandle, keep_days: u16) -> Result<(), String> {
+    if super::settings::normalize_keep_days(keep_days) == super::settings::KEEP_FOREVER {
+        return Ok(());
+    }
     let dir = log_dir(app)?;
     let stamp = local_stamp();
     let today = days_from_civil(stamp.year, stamp.month, stamp.day).ok_or("无法读取本地日期")?;
-    for entry in fs::read_dir(&dir).map_err(|err| err.to_string())?.flatten() {
+    prune_dir(&dir, today, keep_days)
+}
+
+fn prune_dir(dir: &Path, today: i32, keep_days: u16) -> Result<(), String> {
+    if super::settings::normalize_keep_days(keep_days) == super::settings::KEEP_FOREVER {
+        return Ok(());
+    }
+    for entry in fs::read_dir(dir).map_err(|err| err.to_string())?.flatten() {
         if !entry
             .file_type()
             .map(|kind| kind.is_file())
@@ -121,67 +180,70 @@ fn rates(nets: &Networks, dt: f64) -> (f64, f64) {
     (up as f64 / dt, down as f64 / dt)
 }
 
-fn append(app: &AppHandle, reading: &super::HostReading, up: f64, down: f64) -> Result<(), String> {
-    let stamp = local_stamp();
-    let path = log_dir(app)?.join(format!(
-        "{:04}-{:02}-{:02}.csv",
-        stamp.year, stamp.month, stamp.day
-    ));
-    let mut file = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&path)
-        .map_err(|err| err.to_string())?;
-    if file.metadata().map(|meta| meta.len() == 0).unwrap_or(true) {
-        file.write_all("\u{feff}".as_bytes())
-            .map_err(|err| err.to_string())?;
-        file.write_all(HEADER.as_bytes())
-            .map_err(|err| err.to_string())?;
-    }
-    let line = format!(
-        "{:04}-{:02}-{:02} {:02}:{:02}:{:02},{},{},{},{},{}\r\n",
-        stamp.year,
-        stamp.month,
-        stamp.day,
-        stamp.hour,
-        stamp.minute,
-        stamp.second,
-        fmt_num(reading.mem_percent),
-        fmt_bps(up),
-        fmt_bps(down),
-        fmt_opt(reading.cpu_c),
-        fmt_opt(reading.gpu_c),
-    );
-    file.write_all(line.as_bytes())
-        .map_err(|err| err.to_string())?;
-    file.flush().map_err(|err| err.to_string())
-}
-
-fn fmt_num(value: f64) -> String {
-    if value.is_finite() {
-        format!("{value:.1}")
-    } else {
-        String::new()
+fn make_row(stamp: Stamp, reading: &super::HostReading, up: f64, down: f64) -> Row {
+    Row {
+        stamp,
+        mem_percent: reading.mem_percent.is_finite().then_some(reading.mem_percent),
+        up_bps: round_bps(up),
+        down_bps: round_bps(down),
+        cpu_c: reading.cpu_c.filter(|item| item.is_finite()),
+        gpu_c: reading.gpu_c.filter(|item| item.is_finite()),
     }
 }
 
-fn fmt_opt(value: Option<f64>) -> String {
-    value
-        .filter(|item| item.is_finite())
-        .map(|item| format!("{item:.1}"))
-        .unwrap_or_default()
-}
-
-fn fmt_bps(value: f64) -> String {
+fn round_bps(value: f64) -> u64 {
     if !value.is_finite() || value <= 0.0 {
-        return "0".into();
+        return 0;
     }
     let rounded = value.round();
     if rounded >= u64::MAX as f64 {
-        u64::MAX.to_string()
+        u64::MAX
     } else {
-        (rounded as u64).to_string()
+        rounded as u64
     }
+}
+
+fn log_path(dir: &Path, date: (i32, u32, u32)) -> PathBuf {
+    dir.join(format!("{:04}-{:02}-{:02}.xlsx", date.0, date.1, date.2))
+}
+
+fn flush_day(dir: &Path, date: (i32, u32, u32), pending: &[Row]) -> Result<(), String> {
+    let path = log_path(dir, date);
+    let mut rows = match fs::read(&path) {
+        Ok(bytes) if !bytes.is_empty() => xlsx::read_rows(&bytes)?,
+        Ok(_) => Vec::new(),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(err) => return Err(err.to_string()),
+    };
+    rows.extend_from_slice(pending);
+    let bytes = xlsx::write_rows(&rows)?;
+    let tmp = dir.join(format!(
+        ".{:04}-{:02}-{:02}.{}.xlsx.tmp",
+        date.0,
+        date.1,
+        date.2,
+        std::process::id()
+    ));
+    let write_res = (|| -> Result<(), String> {
+        let mut file = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&tmp)
+            .map_err(|err| err.to_string())?;
+        file.write_all(&bytes).map_err(|err| err.to_string())?;
+        file.flush().map_err(|err| err.to_string())?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp);
+        return Err(err);
+    }
+    if let Err(err) = fs::rename(&tmp, &path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(err.to_string());
+    }
+    Ok(())
 }
 
 #[cfg(windows)]
@@ -253,8 +315,7 @@ fn local_stamp() -> Stamp {
     }
 }
 
-#[cfg(not(windows))]
-fn civil_from_days(z: i32) -> (i32, u32, u32) {
+pub(crate) fn civil_from_days(z: i32) -> (i32, u32, u32) {
     let z = z + 719_468;
     let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
     let doe = (z - era * 146_097) as u32;
@@ -268,7 +329,7 @@ fn civil_from_days(z: i32) -> (i32, u32, u32) {
     (y, m, d)
 }
 
-fn days_from_civil(mut year: i32, month: u32, day: u32) -> Option<i32> {
+pub(crate) fn days_from_civil(mut year: i32, month: u32, day: u32) -> Option<i32> {
     if !valid_ymd(year, month, day) {
         return None;
     }
@@ -296,7 +357,9 @@ fn leap(year: i32) -> bool {
 }
 
 fn parse_log_day(name: &str) -> Option<i32> {
-    let stem = name.strip_suffix(".csv")?;
+    let stem = name
+        .strip_suffix(".xlsx")
+        .or_else(|| name.strip_suffix(".csv"))?;
     let (year, rest) = stem.split_once('-')?;
     let (month, day) = rest.split_once('-')?;
     if year.len() != 4 || month.len() != 2 || day.len() != 2 {
@@ -306,8 +369,11 @@ fn parse_log_day(name: &str) -> Option<i32> {
 }
 
 fn is_expired(today: i32, file_day: i32, keep_days: u16) -> bool {
-    let span = i32::from(super::settings::normalize_keep_days(keep_days));
-    file_day < today - (span - 1)
+    let span = super::settings::normalize_keep_days(keep_days);
+    if span == super::settings::KEEP_FOREVER {
+        return false;
+    }
+    file_day < today - (i32::from(span) - 1)
 }
 
 #[cfg(test)]
@@ -339,6 +405,21 @@ mod tests {
             30
         ));
         assert!(is_expired(today, days_from_civil(2026, 9, 24).unwrap(), 30));
+        assert!(!is_expired(
+            today,
+            days_from_civil(2025, 10, 25).unwrap(),
+            365
+        ));
+        assert!(is_expired(
+            today,
+            days_from_civil(2025, 10, 24).unwrap(),
+            365
+        ));
+        assert!(!is_expired(
+            today,
+            days_from_civil(2000, 1, 1).unwrap(),
+            0
+        ));
         assert!(is_expired(today, today - 7, 14));
         assert!(!is_expired(today, today - 6, 14));
 
@@ -357,10 +438,108 @@ mod tests {
 
     #[test]
     fn log_names_must_be_real_dates() {
+        assert!(parse_log_day("2026-10-24.xlsx").is_some());
         assert!(parse_log_day("2026-10-24.csv").is_some());
+        assert_eq!(parse_log_day("2026-02-31.xlsx"), None);
         assert_eq!(parse_log_day("2026-02-31.csv"), None);
         assert_eq!(parse_log_day("2026-10-24.txt"), None);
+        assert_eq!(parse_log_day(".2026-10-24.123.xlsx.tmp"), None);
+        assert_eq!(parse_log_day("notes.xlsx"), None);
         assert_eq!(parse_log_day("notes.csv"), None);
-        assert_eq!(parse_log_day("2026-1-02.csv"), None);
+        assert_eq!(parse_log_day("2026-1-02.xlsx"), None);
+    }
+
+    #[test]
+    fn prune_dir_handles_xlsx_csv_and_forever() {
+        let dir = std::env::temp_dir().join(format!(
+            "meng-meter-prune-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let files = [
+            "2025-10-24.csv",
+            "2025-10-25.csv",
+            "2025-10-24.xlsx",
+            "2025-10-25.xlsx",
+            "2026-10-24.xlsx",
+            "notes.xlsx",
+        ];
+        for name in files {
+            fs::write(dir.join(name), b"x").unwrap();
+        }
+
+        let today = days_from_civil(2026, 10, 24).unwrap();
+        prune_dir(&dir, today, 0).unwrap();
+        for name in files {
+            assert!(dir.join(name).exists(), "{name} should stay when forever");
+        }
+
+        prune_dir(&dir, today, 365).unwrap();
+        assert!(!dir.join("2025-10-24.csv").exists());
+        assert!(!dir.join("2025-10-24.xlsx").exists());
+        assert!(dir.join("2025-10-25.csv").exists());
+        assert!(dir.join("2025-10-25.xlsx").exists());
+        assert!(dir.join("2026-10-24.xlsx").exists());
+        assert!(dir.join("notes.xlsx").exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pending_log_appends_and_survives_restart() {
+        let dir = std::env::temp_dir().join(format!(
+            "meng-meter-append-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let row1 = Row {
+            stamp: Stamp {
+                year: 2026,
+                month: 12,
+                day: 28,
+                hour: 0,
+                minute: 0,
+                second: 41,
+            },
+            mem_percent: Some(74.8),
+            up_bps: 1071,
+            down_bps: 31382,
+            cpu_c: Some(78.2),
+            gpu_c: Some(52.0),
+        };
+        let row2 = Row {
+            stamp: Stamp {
+                year: 2026,
+                month: 12,
+                day: 28,
+                hour: 12,
+                minute: 34,
+                second: 56,
+            },
+            mem_percent: Some(61.5),
+            up_bps: 0,
+            down_bps: 125_000_000,
+            cpu_c: None,
+            gpu_c: Some(45.5),
+        };
+
+        let mut pending1 = PendingLog::default();
+        pending1.record(&dir, row1.clone()).unwrap();
+        assert!(pending1.is_empty());
+
+        // Simulate app restart with a fresh PendingLog
+        let mut pending2 = PendingLog::default();
+        pending2.record(&dir, row2.clone()).unwrap();
+        assert!(pending2.is_empty());
+
+        let bytes = fs::read(dir.join("2026-12-28.xlsx")).unwrap();
+        let parsed = xlsx::read_rows(&bytes).unwrap();
+        assert_eq!(parsed, vec![row1, row2]);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

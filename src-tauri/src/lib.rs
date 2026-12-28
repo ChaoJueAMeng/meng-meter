@@ -23,6 +23,7 @@ mod settings;
 mod taskbar;
 mod trayicon;
 mod windows;
+mod xlsx;
 
 const NO_FPS_W: f64 = 198.0;
 const FPS_W: f64 = 227.0;

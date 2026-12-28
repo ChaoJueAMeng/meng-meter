@@ -1800,6 +1800,8 @@ name = "meng-meter"
 version = "0.4.2"
 dependencies = [
  "cc",
+ "crc32fast",
+ "flate2",
  "serde",
  "serde_json",
  "sysinfo",
