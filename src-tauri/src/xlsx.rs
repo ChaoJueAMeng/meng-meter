@@ -3,6 +3,7 @@ use flate2::write::DeflateEncoder;
 use flate2::Compression;
 use std::fmt::Write as FmtWrite;
 use std::io::{Read, Write};
+use std::sync::OnceLock;
 
 const MAX_XML_BYTES: usize = 32 * 1024 * 1024;
 
@@ -110,16 +111,8 @@ pub(crate) struct Row {
 pub(crate) fn write_rows(rows: &[Row]) -> Result<Vec<u8>, String> {
     let sheet_xml = build_sheet_xml(rows)?;
     let (dos_time, dos_date) = dos_time_date(rows.last().map(|row| row.stamp));
-    let entries: [(&str, &[u8]); 7] = [
-        ("[Content_Types].xml", CONTENT_TYPES_XML.as_bytes()),
-        ("_rels/.rels", ROOT_RELS_XML.as_bytes()),
-        ("xl/workbook.xml", WORKBOOK_XML.as_bytes()),
-        ("xl/_rels/workbook.xml.rels", WORKBOOK_RELS_XML.as_bytes()),
-        ("xl/styles.xml", STYLES_XML.as_bytes()),
-        ("xl/sharedStrings.xml", SHARED_STRINGS_XML.as_bytes()),
-        ("xl/worksheets/sheet1.xml", sheet_xml.as_bytes()),
-    ];
-    write_zip(&entries, dos_time, dos_date)
+    let sheet_entry = prepare_entry("xl/worksheets/sheet1.xml", sheet_xml.as_bytes())?;
+    write_zip_prepared(static_entries(), &sheet_entry, dos_time, dos_date)
 }
 
 pub(crate) fn read_rows(bytes: &[u8]) -> Result<Vec<Row>, String> {
@@ -324,6 +317,52 @@ fn dos_time_date(stamp: Option<Stamp>) -> (u16, u16) {
     (time, date)
 }
 
+struct PreparedEntry {
+    name: &'static [u8],
+    method: u16,
+    crc: u32,
+    payload: Vec<u8>,
+    uncomp_size: u32,
+}
+
+fn prepare_entry(name: &'static str, raw: &[u8]) -> Result<PreparedEntry, String> {
+    let crc = crc32fast::hash(raw);
+    let mut encoder = DeflateEncoder::new(Vec::new(), Compression::default());
+    encoder.write_all(raw).map_err(|err| err.to_string())?;
+    let deflated = encoder.finish().map_err(|err| err.to_string())?;
+    let (method, payload) = if deflated.len() < raw.len() {
+        (8, deflated)
+    } else {
+        (0, raw.to_vec())
+    };
+    let uncomp_size = u32::try_from(raw.len()).map_err(|_| "xlsx 条目过大")?;
+    Ok(PreparedEntry {
+        name: name.as_bytes(),
+        method,
+        crc,
+        payload,
+        uncomp_size,
+    })
+}
+
+fn static_entries() -> &'static [PreparedEntry] {
+    static ENTRIES: OnceLock<Vec<PreparedEntry>> = OnceLock::new();
+    ENTRIES.get_or_init(|| {
+        let raw_entries: [(&'static str, &'static [u8]); 6] = [
+            ("[Content_Types].xml", CONTENT_TYPES_XML.as_bytes()),
+            ("_rels/.rels", ROOT_RELS_XML.as_bytes()),
+            ("xl/workbook.xml", WORKBOOK_XML.as_bytes()),
+            ("xl/_rels/workbook.xml.rels", WORKBOOK_RELS_XML.as_bytes()),
+            ("xl/styles.xml", STYLES_XML.as_bytes()),
+            ("xl/sharedStrings.xml", SHARED_STRINGS_XML.as_bytes()),
+        ];
+        raw_entries
+            .into_iter()
+            .map(|(name, raw)| prepare_entry(name, raw).expect("static xlsx entry"))
+            .collect()
+    })
+}
+
 struct CentralEntry<'a> {
     name: &'a [u8],
     method: u16,
@@ -333,48 +372,48 @@ struct CentralEntry<'a> {
     lfh_offset: u32,
 }
 
-fn write_zip(entries: &[(&str, &[u8])], dos_time: u16, dos_date: u16) -> Result<Vec<u8>, String> {
-    let mut out = Vec::with_capacity(4096);
-    let mut cd_entries = Vec::with_capacity(entries.len());
+fn write_zip_prepared(
+    static_parts: &[PreparedEntry],
+    sheet_part: &PreparedEntry,
+    dos_time: u16,
+    dos_date: u16,
+) -> Result<Vec<u8>, String> {
+    let total_entries = static_parts.len() + 1;
+    let est_size = static_parts
+        .iter()
+        .map(|e| e.payload.len() + 128)
+        .sum::<usize>()
+        + sheet_part.payload.len()
+        + 256;
+    let mut out = Vec::with_capacity(est_size);
+    let mut cd_entries = Vec::with_capacity(total_entries);
 
-    for &(name, raw) in entries {
-        let name_bytes = name.as_bytes();
-        let crc = crc32fast::hash(raw);
-        let mut encoder = DeflateEncoder::new(Vec::new(), Compression::default());
-        encoder.write_all(raw).map_err(|err| err.to_string())?;
-        let deflated = encoder.finish().map_err(|err| err.to_string())?;
-        let (method, payload): (u16, &[u8]) = if deflated.len() < raw.len() {
-            (8, &deflated)
-        } else {
-            (0, raw)
-        };
-
+    for entry in static_parts.iter().chain(std::iter::once(sheet_part)) {
         let lfh_offset = u32::try_from(out.len()).map_err(|_| "xlsx 文件过大")?;
-        let comp_size = u32::try_from(payload.len()).map_err(|_| "xlsx 条目过大")?;
-        let uncomp_size = u32::try_from(raw.len()).map_err(|_| "xlsx 条目过大")?;
-        let name_len = u16::try_from(name_bytes.len()).map_err(|_| "条目名过长")?;
+        let comp_size = u32::try_from(entry.payload.len()).map_err(|_| "xlsx 条目过大")?;
+        let name_len = u16::try_from(entry.name.len()).map_err(|_| "条目名过长")?;
 
         // Local file header
         out.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
         out.extend_from_slice(&20u16.to_le_bytes()); // version needed
         out.extend_from_slice(&0u16.to_le_bytes()); // flags
-        out.extend_from_slice(&method.to_le_bytes());
+        out.extend_from_slice(&entry.method.to_le_bytes());
         out.extend_from_slice(&dos_time.to_le_bytes());
         out.extend_from_slice(&dos_date.to_le_bytes());
-        out.extend_from_slice(&crc.to_le_bytes());
+        out.extend_from_slice(&entry.crc.to_le_bytes());
         out.extend_from_slice(&comp_size.to_le_bytes());
-        out.extend_from_slice(&uncomp_size.to_le_bytes());
+        out.extend_from_slice(&entry.uncomp_size.to_le_bytes());
         out.extend_from_slice(&name_len.to_le_bytes());
         out.extend_from_slice(&0u16.to_le_bytes()); // extra len
-        out.extend_from_slice(name_bytes);
-        out.extend_from_slice(payload);
+        out.extend_from_slice(entry.name);
+        out.extend_from_slice(&entry.payload);
 
         cd_entries.push(CentralEntry {
-            name: name_bytes,
-            method,
-            crc,
+            name: entry.name,
+            method: entry.method,
+            crc: entry.crc,
             comp_size,
-            uncomp_size,
+            uncomp_size: entry.uncomp_size,
             lfh_offset,
         });
     }
