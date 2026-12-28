@@ -15,6 +15,7 @@ pub fn listen(on_focus: impl Fn() + Send + 'static) {
 #[cfg(windows)]
 mod windows {
     use super::*;
+    use crate::winutil::wide;
     use std::thread;
 
     const MUTEX_NAME: &str = r"Local\com.meng.meter.instance";
@@ -25,10 +26,6 @@ mod windows {
     const WAIT_OBJECT_0: u32 = 0;
 
     static MUTEX: AtomicIsize = AtomicIsize::new(0);
-
-    fn wide(text: &str) -> Vec<u16> {
-        text.encode_utf16().chain(std::iter::once(0)).collect()
-    }
 
     pub fn acquire() {
         unsafe {

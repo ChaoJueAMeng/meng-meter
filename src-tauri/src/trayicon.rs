@@ -69,7 +69,7 @@ fn base_template() -> &'static Vec<u8> {
     })
 }
 
-fn render_rgba(history: &[f64]) -> Vec<u8> {
+pub fn render_rgba(history: &[f64]) -> Vec<u8> {
     let size = SIZE as usize;
     let mut rgba = base_template().clone();
     let points = plot_points(history, PLOT_L, PLOT_R, PLOT_T, PLOT_B);
@@ -107,8 +107,12 @@ fn render_rgba(history: &[f64]) -> Vec<u8> {
     rgba
 }
 
+pub fn image_from_rgba(rgba: Vec<u8>) -> Image<'static> {
+    Image::new_owned(rgba, SIZE, SIZE)
+}
+
 pub fn render(history: &[f64]) -> Image<'static> {
-    Image::new_owned(render_rgba(history), SIZE, SIZE)
+    image_from_rgba(render_rgba(history))
 }
 
 fn plot_points(history: &[f64], left: f32, right: f32, top: f32, bottom: f32) -> Vec<PlotPoint> {

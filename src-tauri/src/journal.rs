@@ -1,61 +1,115 @@
+use crate::winutil;
 use crate::xlsx::{self, Row, Stamp};
-use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::collections::BTreeMap;
+use std::fs;
 use std::path::{Path, PathBuf};
-use std::thread;
-use std::time::{Duration, Instant};
+use std::sync::{Condvar, Mutex, OnceLock};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use sysinfo::Networks;
 use tauri::{AppHandle, Manager};
 
 const INTERVAL: Duration = Duration::from_secs(60);
 const MAX_PENDING_ROWS: usize = 2_880;
 
+type DayKey = (i32, u32, u32);
+
+struct ShutdownCtrl {
+    stop: Mutex<bool>,
+    cv: Condvar,
+    worker: Mutex<Option<JoinHandle<()>>>,
+}
+
+static SHUTDOWN: OnceLock<ShutdownCtrl> = OnceLock::new();
+
+fn shutdown_ctrl() -> &'static ShutdownCtrl {
+    SHUTDOWN.get_or_init(|| ShutdownCtrl {
+        stop: Mutex::new(false),
+        cv: Condvar::new(),
+        worker: Mutex::new(None),
+    })
+}
+
+#[derive(Clone)]
+struct DayCache {
+    date: DayKey,
+    rows: Vec<Row>,
+    len: u64,
+    modified: Option<SystemTime>,
+}
+
 #[derive(Default)]
 struct PendingLog {
-    date: Option<(i32, u32, u32)>,
-    rows: Vec<Row>,
+    pending: BTreeMap<DayKey, Vec<Row>>,
+    cached: Option<DayCache>,
 }
 
 impl PendingLog {
     fn is_empty(&self) -> bool {
-        self.rows.is_empty()
+        self.pending.values().all(Vec::is_empty)
+    }
+
+    fn total_pending(&self) -> usize {
+        self.pending.values().map(Vec::len).sum()
     }
 
     fn record(&mut self, dir: &Path, row: Row) -> Result<(), String> {
         let date = (row.stamp.year, row.stamp.month, row.stamp.day);
-        if let Some(prev) = self.date {
-            if prev != date {
-                if !self.rows.is_empty() {
-                    let _ = flush_day(dir, prev, &self.rows);
-                    self.rows.clear();
+        while self.total_pending() >= MAX_PENDING_ROWS {
+            let Some(&oldest_date) = self.pending.keys().next() else {
+                break;
+            };
+            let remove_key = if let Some(list) = self.pending.get_mut(&oldest_date) {
+                if !list.is_empty() {
+                    list.remove(0);
                 }
-                self.date = Some(date);
+                list.is_empty()
+            } else {
+                true
+            };
+            if remove_key {
+                self.pending.remove(&oldest_date);
             }
-        } else {
-            self.date = Some(date);
         }
-        if self.rows.len() >= MAX_PENDING_ROWS {
-            self.rows.remove(0);
-        }
-        self.rows.push(row);
+        self.pending.entry(date).or_default().push(row);
         self.flush(dir)
     }
 
     fn flush(&mut self, dir: &Path) -> Result<(), String> {
-        let Some(date) = self.date else {
-            return Ok(());
-        };
-        if self.rows.is_empty() {
-            return Ok(());
+        let dates: Vec<DayKey> = self.pending.keys().copied().collect();
+        let mut last_err = None;
+        for date in dates {
+            let rows_to_add = match self.pending.get(&date) {
+                Some(list) if !list.is_empty() => list.as_slice(),
+                _ => {
+                    self.pending.remove(&date);
+                    continue;
+                }
+            };
+            match flush_day(dir, date, rows_to_add, &mut self.cached) {
+                Ok(()) => {
+                    self.pending.remove(&date);
+                }
+                Err(err) => {
+                    last_err = Some(err);
+                }
+            }
         }
-        flush_day(dir, date, &self.rows)?;
-        self.rows.clear();
-        Ok(())
+        match last_err {
+            Some(err) => Err(err),
+            None => Ok(()),
+        }
     }
 }
 
 pub(crate) fn spawn(app: AppHandle) {
-    thread::Builder::new()
+    let ctrl = shutdown_ctrl();
+    let mut slot = winutil::lock_unpoison(&ctrl.worker);
+    if slot.is_some() {
+        return;
+    }
+    *winutil::lock_unpoison(&ctrl.stop) = false;
+    let handle = thread::Builder::new()
         .name("meng-journal".into())
         .spawn(move || {
             let mut nets = Networks::new_with_refreshed_list();
@@ -64,8 +118,28 @@ pub(crate) fn spawn(app: AppHandle) {
             let mut last_pruned_day = current_day();
             let mut pending = PendingLog::default();
             let _ = prune_current(&app);
+            let ctrl = shutdown_ctrl();
             loop {
-                thread::sleep(INTERVAL);
+                let stopping = {
+                    let guard = winutil::lock_unpoison(&ctrl.stop);
+                    if *guard {
+                        true
+                    } else {
+                        let (guard, _) = ctrl
+                            .cv
+                            .wait_timeout(guard, INTERVAL)
+                            .unwrap_or_else(|err| err.into_inner());
+                        *guard
+                    }
+                };
+                if stopping {
+                    if !pending.is_empty() {
+                        if let Ok(dir) = log_dir(&app) {
+                            let _ = pending.flush(&dir);
+                        }
+                    }
+                    break;
+                }
                 let (enabled, _) = log_prefs(&app);
                 if enabled {
                     let dt = last.elapsed().as_secs_f64().max(0.05);
@@ -101,6 +175,20 @@ pub(crate) fn spawn(app: AppHandle) {
             }
         })
         .ok();
+    *slot = handle;
+}
+
+pub(crate) fn shutdown() {
+    let ctrl = shutdown_ctrl();
+    {
+        let mut stop = winutil::lock_unpoison(&ctrl.stop);
+        *stop = true;
+        ctrl.cv.notify_all();
+    }
+    let worker = winutil::lock_unpoison(&ctrl.worker).take();
+    if let Some(handle) = worker {
+        let _ = handle.join();
+    }
 }
 
 fn current_day() -> Option<i32> {
@@ -203,45 +291,72 @@ fn round_bps(value: f64) -> u64 {
     }
 }
 
-fn log_path(dir: &Path, date: (i32, u32, u32)) -> PathBuf {
+fn log_path(dir: &Path, date: DayKey) -> PathBuf {
     dir.join(format!("{:04}-{:02}-{:02}.xlsx", date.0, date.1, date.2))
 }
 
-fn flush_day(dir: &Path, date: (i32, u32, u32), pending: &[Row]) -> Result<(), String> {
+fn file_stamp(path: &Path) -> Option<(u64, Option<SystemTime>)> {
+    let meta = fs::metadata(path).ok()?;
+    Some((meta.len(), meta.modified().ok()))
+}
+
+fn backup_corrupt(dir: &Path, date: DayKey, path: &Path) {
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let backup = dir.join(format!(
+        "{:04}-{:02}-{:02}.corrupt.{ts}.xlsx",
+        date.0, date.1, date.2
+    ));
+    let _ = fs::rename(path, backup);
+}
+
+fn flush_day(
+    dir: &Path,
+    date: DayKey,
+    pending: &[Row],
+    cached: &mut Option<DayCache>,
+) -> Result<(), String> {
     let path = log_path(dir, date);
-    let mut rows = match fs::read(&path) {
-        Ok(bytes) if !bytes.is_empty() => xlsx::read_rows(&bytes)?,
-        Ok(_) => Vec::new(),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Vec::new(),
-        Err(err) => return Err(err.to_string()),
+    let disk_meta = file_stamp(&path);
+    let cache_hit = cached.as_ref().is_some_and(|c| {
+        c.date == date
+            && disk_meta
+                .as_ref()
+                .is_some_and(|(len, mtime)| *len == c.len && *mtime == c.modified)
+    });
+
+    let mut rows = if cache_hit {
+        cached.as_ref().map(|c| c.rows.clone()).unwrap_or_default()
+    } else {
+        match fs::read(&path) {
+            Ok(bytes) if !bytes.is_empty() => match xlsx::read_rows(&bytes) {
+                Ok(parsed) => parsed,
+                Err(_) => {
+                    backup_corrupt(dir, date, &path);
+                    Vec::new()
+                }
+            },
+            Ok(_) => Vec::new(),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+            Err(err) => return Err(err.to_string()),
+        }
     };
+
     rows.extend_from_slice(pending);
     let bytes = xlsx::write_rows(&rows)?;
-    let tmp = dir.join(format!(
-        ".{:04}-{:02}-{:02}.{}.xlsx.tmp",
-        date.0,
-        date.1,
-        date.2,
-        std::process::id()
-    ));
-    let write_res = (|| -> Result<(), String> {
-        let mut file = OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(true)
-            .open(&tmp)
-            .map_err(|err| err.to_string())?;
-        file.write_all(&bytes).map_err(|err| err.to_string())?;
-        file.flush().map_err(|err| err.to_string())?;
-        Ok(())
-    })();
-    if let Err(err) = write_res {
-        let _ = fs::remove_file(&tmp);
-        return Err(err);
-    }
-    if let Err(err) = fs::rename(&tmp, &path) {
-        let _ = fs::remove_file(&tmp);
-        return Err(err.to_string());
+    winutil::atomic_write(&path, &bytes)?;
+
+    if let Some((len, modified)) = file_stamp(&path) {
+        *cached = Some(DayCache {
+            date,
+            rows,
+            len,
+            modified,
+        });
+    } else if cached.as_ref().is_some_and(|c| c.date == date) {
+        *cached = None;
     }
     Ok(())
 }
@@ -296,8 +411,6 @@ fn local_stamp() -> Stamp {
 
 #[cfg(not(windows))]
 fn local_stamp() -> Stamp {
-    use std::time::{SystemTime, UNIX_EPOCH};
-
     let secs = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|elapsed| elapsed.as_secs())
@@ -380,6 +493,24 @@ fn is_expired(today: i32, file_day: i32, keep_days: u16) -> bool {
 mod tests {
     use super::*;
 
+    fn sample_row(year: i32, month: u32, day: u32, hour: u32, minute: u32, second: u32) -> Row {
+        Row {
+            stamp: Stamp {
+                year,
+                month,
+                day,
+                hour,
+                minute,
+                second,
+            },
+            mem_percent: Some(61.5),
+            up_bps: 100,
+            down_bps: 200,
+            cpu_c: Some(55.0),
+            gpu_c: Some(45.5),
+        }
+    }
+
     #[test]
     fn unix_epoch_and_leap_day() {
         assert_eq!(days_from_civil(1970, 1, 1), Some(0));
@@ -444,6 +575,7 @@ mod tests {
         assert_eq!(parse_log_day("2026-02-31.csv"), None);
         assert_eq!(parse_log_day("2026-10-24.txt"), None);
         assert_eq!(parse_log_day(".2026-10-24.123.xlsx.tmp"), None);
+        assert_eq!(parse_log_day("2026-10-24.corrupt.123.xlsx"), None);
         assert_eq!(parse_log_day("notes.xlsx"), None);
         assert_eq!(parse_log_day("notes.csv"), None);
         assert_eq!(parse_log_day("2026-1-02.xlsx"), None);
@@ -511,21 +643,7 @@ mod tests {
             cpu_c: Some(78.2),
             gpu_c: Some(52.0),
         };
-        let row2 = Row {
-            stamp: Stamp {
-                year: 2026,
-                month: 12,
-                day: 28,
-                hour: 12,
-                minute: 34,
-                second: 56,
-            },
-            mem_percent: Some(61.5),
-            up_bps: 0,
-            down_bps: 125_000_000,
-            cpu_c: None,
-            gpu_c: Some(45.5),
-        };
+        let row2 = sample_row(2026, 12, 28, 12, 34, 56);
 
         let mut pending1 = PendingLog::default();
         pending1.record(&dir, row1.clone()).unwrap();
@@ -539,6 +657,74 @@ mod tests {
         let bytes = fs::read(dir.join("2026-12-28.xlsx")).unwrap();
         let parsed = xlsx::read_rows(&bytes).unwrap();
         assert_eq!(parsed, vec![row1, row2]);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn corrupt_xlsx_is_backed_up_and_logging_recovers() {
+        let dir = std::env::temp_dir().join(format!(
+            "meng-meter-corrupt-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        fs::write(dir.join("2026-12-28.xlsx"), b"not a zip file").unwrap();
+
+        let row = sample_row(2026, 12, 28, 9, 0, 0);
+        let mut pending = PendingLog::default();
+        pending.record(&dir, row.clone()).unwrap();
+        assert!(pending.is_empty());
+
+        let bytes = fs::read(dir.join("2026-12-28.xlsx")).unwrap();
+        let parsed = xlsx::read_rows(&bytes).unwrap();
+        assert_eq!(parsed, vec![row]);
+
+        let backups: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains(".corrupt."))
+            .collect();
+        assert_eq!(backups.len(), 1);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pending_log_keeps_multi_day_rows_until_flushed() {
+        let dir = std::env::temp_dir().join(format!(
+            "meng-meter-multiday-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        // Create a directory at yesterday's file path to force flush_day failure
+        let yesterday_path = dir.join("2026-12-27.xlsx");
+        fs::create_dir_all(&yesterday_path).unwrap();
+
+        let mut pending = PendingLog::default();
+        let row_y = sample_row(2026, 12, 27, 23, 59, 0);
+        let row_t = sample_row(2026, 12, 28, 0, 1, 0);
+
+        assert!(pending.record(&dir, row_y.clone()).is_err());
+        // Recording today's row flushes today but keeps yesterday's pending row intact
+        assert!(pending.record(&dir, row_t.clone()).is_err());
+        assert_eq!(
+            xlsx::read_rows(&fs::read(dir.join("2026-12-28.xlsx")).unwrap()).unwrap(),
+            vec![row_t]
+        );
+        assert_eq!(pending.total_pending(), 1);
+
+        // Unlock yesterday's path and flush
+        fs::remove_dir(&yesterday_path).unwrap();
+        pending.flush(&dir).unwrap();
+        assert!(pending.is_empty());
+        assert_eq!(
+            xlsx::read_rows(&fs::read(&yesterday_path).unwrap()).unwrap(),
+            vec![row_y]
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

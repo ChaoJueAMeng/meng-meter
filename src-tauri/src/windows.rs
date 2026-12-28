@@ -84,6 +84,7 @@ pub fn ensure(app: &AppHandle, label: &str) -> Option<(WebviewWindow, bool)> {
         Ok(win) => win,
         Err(_) => return app.get_webview_window(label).map(|w| (w, false)),
     };
+    crate::fps::invalidate_pid_cache();
     if label != "settings" {
         set_low_memory_usage(&win);
     }

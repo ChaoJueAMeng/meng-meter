@@ -1,3 +1,5 @@
+use crate::settings::Settings;
+use crate::winutil::{self, ScreenRect};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -5,9 +7,7 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::thread;
 use std::time::Duration;
 use tauri::window::Color;
-use tauri::{AppHandle, LogicalSize, Manager, PhysicalPosition, WebviewWindow};
-
-use crate::settings::Settings;
+use tauri::{AppHandle, Emitter, LogicalSize, Manager, PhysicalPosition, WebviewWindow};
 
 const PAD: f64 = 10.0;
 const BAR: f64 = 44.0;
@@ -43,7 +43,7 @@ struct OverlaysFile {
     fps: OverlayGeom,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct OverlayView {
     pub kind: String,
@@ -53,6 +53,21 @@ pub struct OverlayView {
     pub opacity: f64,
     pub w: f64,
     pub h: f64,
+}
+
+#[derive(Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+struct OverlayBox {
+    w: f64,
+    h: f64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct BoxEdges {
+    left: i32,
+    top: i32,
+    right: i32,
+    bottom: i32,
 }
 
 pub fn apply(app: &AppHandle, settings: &Settings) {
@@ -84,6 +99,16 @@ pub fn apply(app: &AppHandle, settings: &Settings) {
         present,
     );
     place_lock_button(app, settings.overlay_locked || !present);
+}
+
+pub fn reset_positions(app: &AppHandle, settings: &Settings) {
+    let fresh = fallback(app);
+    {
+        let mut guard = file_mut(app);
+        *guard = fresh.clone();
+    }
+    write(app, &fresh);
+    apply(app, settings);
 }
 
 pub fn view(app: &AppHandle, kind: &str, locked: bool, shown: bool) -> Option<OverlayView> {
@@ -148,10 +173,10 @@ pub fn begin_drag(app: AppHandle, kind: String) {
         let mut last_cursor = Some((c0x, c0y));
         loop {
             thread::sleep(Duration::from_millis(8));
-            if LOCKED.load(Ordering::SeqCst) || !crate::wininput::left_down() {
+            if LOCKED.load(Ordering::SeqCst) || !winutil::primary_button_down() {
                 break;
             }
-            if let Some(cur) = crate::wininput::cursor_pos() {
+            if let Some(cur) = winutil::cursor_pos() {
                 if last_cursor == Some(cur) {
                     continue;
                 }
@@ -224,10 +249,10 @@ pub fn begin_resize(app: AppHandle, kind: String, corner: String) {
         let mut last_cursor = Some((c0x, c0y));
         loop {
             thread::sleep(Duration::from_millis(8));
-            if LOCKED.load(Ordering::SeqCst) || !crate::wininput::left_down() {
+            if LOCKED.load(Ordering::SeqCst) || !winutil::primary_button_down() {
                 break;
             }
-            if let Some(cur) = crate::wininput::cursor_pos() {
+            if let Some(cur) = winutil::cursor_pos() {
                 if last_cursor == Some(cur) {
                     continue;
                 }
@@ -247,23 +272,70 @@ pub fn begin_resize(app: AppHandle, kind: String, corner: String) {
                 let scale = win.scale_factor().unwrap_or(scale0).max(0.01);
                 let dx = cursor.x as i32 - c0x;
                 let dy = cursor.y as i32 - c0y;
-                let (left, top, right, bottom) = match corner2.as_str() {
-                    "se" => (fixed_left, fixed_top, fixed_right + dx, fixed_bottom + dy),
-                    "nw" => (fixed_left + dx, fixed_top + dy, fixed_right, fixed_bottom),
-                    "ne" => (fixed_left, fixed_top + dy, fixed_right + dx, fixed_bottom),
-                    "sw" => (fixed_left + dx, fixed_top, fixed_right, fixed_bottom + dy),
-                    "n" => (fixed_left, fixed_top + dy, fixed_right, fixed_bottom),
-                    "s" => (fixed_left, fixed_top, fixed_right, fixed_bottom + dy),
-                    "e" => (fixed_left, fixed_top, fixed_right + dx, fixed_bottom),
-                    "w" => (fixed_left + dx, fixed_top, fixed_right, fixed_bottom),
+                let raw = match corner2.as_str() {
+                    "se" => BoxEdges {
+                        left: fixed_left,
+                        top: fixed_top,
+                        right: fixed_right + dx,
+                        bottom: fixed_bottom + dy,
+                    },
+                    "nw" => BoxEdges {
+                        left: fixed_left + dx,
+                        top: fixed_top + dy,
+                        right: fixed_right,
+                        bottom: fixed_bottom,
+                    },
+                    "ne" => BoxEdges {
+                        left: fixed_left,
+                        top: fixed_top + dy,
+                        right: fixed_right + dx,
+                        bottom: fixed_bottom,
+                    },
+                    "sw" => BoxEdges {
+                        left: fixed_left + dx,
+                        top: fixed_top,
+                        right: fixed_right,
+                        bottom: fixed_bottom + dy,
+                    },
+                    "n" => BoxEdges {
+                        left: fixed_left,
+                        top: fixed_top + dy,
+                        right: fixed_right,
+                        bottom: fixed_bottom,
+                    },
+                    "s" => BoxEdges {
+                        left: fixed_left,
+                        top: fixed_top,
+                        right: fixed_right,
+                        bottom: fixed_bottom + dy,
+                    },
+                    "e" => BoxEdges {
+                        left: fixed_left,
+                        top: fixed_top,
+                        right: fixed_right + dx,
+                        bottom: fixed_bottom,
+                    },
+                    "w" => BoxEdges {
+                        left: fixed_left + dx,
+                        top: fixed_top,
+                        right: fixed_right,
+                        bottom: fixed_bottom,
+                    },
                     _ => return,
                 };
-                let (sx, sy, sw, sh) =
-                    screen_rect(&win, (left + right) / 2, (top + bottom) / 2, true);
-                let (left, top, right, bottom) =
-                    clamp_resize_edges(corner2.as_str(), left, top, right, bottom, sx, sy, sw, sh);
-                let w = ((right - left) as f64 / scale).round().clamp(MIN_W, MAX_W);
-                let h = ((bottom - top) as f64 / scale).round().clamp(MIN_H, MAX_H);
+                let screen = screen_rect(
+                    &win,
+                    (raw.left + raw.right) / 2,
+                    (raw.top + raw.bottom) / 2,
+                    true,
+                );
+                let edges = clamp_resize_edges(corner2.as_str(), raw, screen);
+                let w = ((edges.right - edges.left) as f64 / scale)
+                    .round()
+                    .clamp(MIN_W, MAX_W);
+                let h = ((edges.bottom - edges.top) as f64 / scale)
+                    .round()
+                    .clamp(MIN_H, MAX_H);
                 let wp = (w * scale).round() as i32;
                 let hp = (h * scale).round() as i32;
                 let (cx, cy) = match corner2.as_str() {
@@ -351,19 +423,23 @@ fn place(
 }
 
 fn sync_page(win: &WebviewWindow, kind: &str, locked: bool, shown: bool, geom: &OverlayGeom) {
-    let mode = if locked { "on" } else { "off" };
-    let shown_mode = if shown { "on" } else { "off" };
     let color = if valid_color(&geom.color) {
-        geom.color.as_str()
+        geom.color.clone()
     } else {
-        "#ffffff"
+        "#ffffff".to_string()
     };
-    let _ = win.eval(format!(
-        "document.documentElement.dataset.kind='{kind}';document.documentElement.dataset.locked='{mode}';document.documentElement.dataset.shown='{shown_mode}';document.documentElement.style.setProperty('--ink','{color}');document.documentElement.style.setProperty('--fade','{opacity}');document.documentElement.style.setProperty('--box-w','{w}px');document.documentElement.style.setProperty('--box-h','{h}px');",
-        opacity = geom.opacity,
-        w = geom.w,
-        h = geom.h
-    ));
+    let _ = win.emit(
+        "overlay-sync",
+        OverlayView {
+            kind: kind.to_string(),
+            locked,
+            shown,
+            color,
+            opacity: geom.opacity,
+            w: geom.w,
+            h: geom.h,
+        },
+    );
 }
 
 fn place_lock_button(app: &AppHandle, locked: bool) {
@@ -398,9 +474,7 @@ fn place_lock_button(app: &AppHandle, locked: bool) {
 }
 
 fn sync_box(win: &WebviewWindow, w: f64, h: f64) {
-    let _ = win.eval(format!(
-        "document.documentElement.style.setProperty('--box-w','{w}px');document.documentElement.style.setProperty('--box-h','{h}px');"
-    ));
+    let _ = win.emit("overlay-box", OverlayBox { w, h });
 }
 
 fn commit_origin(app: &AppHandle, kind: &str) {
@@ -495,11 +569,11 @@ fn clamp_box_to_screen(
     h: i32,
     follow_cursor: bool,
 ) -> (i32, i32) {
-    let (sx, sy, sw, sh) = screen_rect(win, x + w / 2, y + h / 2, follow_cursor);
-    clamp_origin(x, y, w, h, sx, sy, sw, sh)
+    let screen = screen_rect(win, x + w / 2, y + h / 2, follow_cursor);
+    winutil::clamp_origin(x, y, w, h, screen)
 }
 
-fn screen_rect(win: &WebviewWindow, x: i32, y: i32, follow_cursor: bool) -> (i32, i32, i32, i32) {
+fn screen_rect(win: &WebviewWindow, x: i32, y: i32, follow_cursor: bool) -> ScreenRect {
     let cursor_mon = if follow_cursor {
         win.cursor_position()
             .ok()
@@ -515,53 +589,47 @@ fn screen_rect(win: &WebviewWindow, x: i32, y: i32, follow_cursor: bool) -> (i32
         Some(monitor) => {
             let pos = monitor.position();
             let size = monitor.size();
-            (pos.x, pos.y, size.width as i32, size.height as i32)
+            ScreenRect {
+                x: pos.x,
+                y: pos.y,
+                w: size.width as i32,
+                h: size.height as i32,
+            }
         }
-        None => (0, 0, 1920, 1080),
+        None => ScreenRect {
+            x: 0,
+            y: 0,
+            w: 1920,
+            h: 1080,
+        },
     }
 }
 
-fn clamp_origin(x: i32, y: i32, w: i32, h: i32, sx: i32, sy: i32, sw: i32, sh: i32) -> (i32, i32) {
-    let max_x = (sx + sw - w).max(sx);
-    let max_y = (sy + sh - h).max(sy);
-    (x.clamp(sx, max_x), y.clamp(sy, max_y))
-}
-
-fn clamp_resize_edges(
-    corner: &str,
-    mut left: i32,
-    mut top: i32,
-    mut right: i32,
-    mut bottom: i32,
-    sx: i32,
-    sy: i32,
-    sw: i32,
-    sh: i32,
-) -> (i32, i32, i32, i32) {
-    let sr = sx + sw;
-    let sb = sy + sh;
+fn clamp_resize_edges(corner: &str, mut edges: BoxEdges, screen: ScreenRect) -> BoxEdges {
+    let sr = screen.right();
+    let sb = screen.bottom();
     match corner {
         "e" | "se" | "ne" => {
-            right = right.clamp(left, sr.max(left));
+            edges.right = edges.right.clamp(edges.left, sr.max(edges.left));
         }
         "w" | "sw" | "nw" => {
-            left = left.clamp(sx.min(right), right);
+            edges.left = edges.left.clamp(screen.x.min(edges.right), edges.right);
         }
         _ => {}
     }
     match corner {
         "s" | "se" | "sw" => {
-            bottom = bottom.clamp(top, sb.max(top));
+            edges.bottom = edges.bottom.clamp(edges.top, sb.max(edges.top));
         }
         "n" | "ne" | "nw" => {
-            top = top.clamp(sy.min(bottom), bottom);
+            edges.top = edges.top.clamp(screen.y.min(edges.bottom), edges.bottom);
         }
         _ => {}
     }
-    (left, top, right, bottom)
+    edges
 }
 
-fn window<'a>(app: &'a AppHandle, kind: &str) -> Option<WebviewWindow> {
+fn window(app: &AppHandle, kind: &str) -> Option<WebviewWindow> {
     app.get_webview_window(window_label(kind)?)
 }
 
@@ -626,11 +694,8 @@ fn write(app: &AppHandle, file: &OverlaysFile) {
     let Some(path) = store_path(app) else {
         return;
     };
-    if let Some(dir) = path.parent() {
-        let _ = fs::create_dir_all(dir);
-    }
     if let Ok(bytes) = serde_json::to_vec_pretty(file) {
-        let _ = fs::write(path, bytes);
+        let _ = winutil::atomic_write(&path, &bytes);
     }
 }
 
@@ -708,9 +773,10 @@ fn valid_color(color: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        clamp_origin, clamp_resize_edges, frame_left, on_screen, outer_size, BAR, MIN_W, PAD,
+        clamp_resize_edges, frame_left, on_screen, outer_size, BoxEdges, BAR, MIN_W, PAD,
         TOOLBAR_MIN_W,
     };
+    use crate::winutil::{clamp_origin, ScreenRect};
 
     #[test]
     fn master_hide_keeps_saved_components_off_screen() {
@@ -738,39 +804,86 @@ mod tests {
 
     #[test]
     fn drag_keeps_box_inside_screen() {
-        let screen = (0, 0, 1920, 1080);
-        assert_eq!(
-            clamp_origin(100, 80, 128, 72, screen.0, screen.1, screen.2, screen.3),
-            (100, 80)
-        );
-        assert_eq!(
-            clamp_origin(-40, -20, 128, 72, screen.0, screen.1, screen.2, screen.3),
-            (0, 0)
-        );
-        assert_eq!(
-            clamp_origin(1900, 1070, 128, 72, screen.0, screen.1, screen.2, screen.3),
-            (1792, 1008)
-        );
-        assert_eq!(
-            clamp_origin(-200, 40, 128, 72, -1920, 0, 1920, 1080),
-            (-200, 40)
-        );
-        assert_eq!(
-            clamp_origin(-2000, 40, 128, 72, -1920, 0, 1920, 1080),
-            (-1920, 40)
-        );
+        let screen = ScreenRect {
+            x: 0,
+            y: 0,
+            w: 1920,
+            h: 1080,
+        };
+        let left_screen = ScreenRect {
+            x: -1920,
+            y: 0,
+            w: 1920,
+            h: 1080,
+        };
+        assert_eq!(clamp_origin(100, 80, 128, 72, screen), (100, 80));
+        assert_eq!(clamp_origin(-40, -20, 128, 72, screen), (0, 0));
+        assert_eq!(clamp_origin(1900, 1070, 128, 72, screen), (1792, 1008));
+        assert_eq!(clamp_origin(-200, 40, 128, 72, left_screen), (-200, 40));
+        assert_eq!(clamp_origin(-2000, 40, 128, 72, left_screen), (-1920, 40));
     }
 
     #[test]
     fn resize_keeps_moving_edges_inside_screen() {
-        let (left, top, right, bottom) =
-            clamp_resize_edges("se", 100, 80, 2200, 1400, 0, 0, 1920, 1080);
-        assert_eq!((left, top, right, bottom), (100, 80, 1920, 1080));
-        let (left, top, right, bottom) =
-            clamp_resize_edges("nw", -80, -40, 200, 160, 0, 0, 1920, 1080);
-        assert_eq!((left, top, right, bottom), (0, 0, 200, 160));
-        let (left, top, right, bottom) =
-            clamp_resize_edges("e", 100, 80, 3000, 160, 0, 0, 1920, 1080);
-        assert_eq!((left, top, right, bottom), (100, 80, 1920, 160));
+        let screen = ScreenRect {
+            x: 0,
+            y: 0,
+            w: 1920,
+            h: 1080,
+        };
+        assert_eq!(
+            clamp_resize_edges(
+                "se",
+                BoxEdges {
+                    left: 100,
+                    top: 80,
+                    right: 2200,
+                    bottom: 1400,
+                },
+                screen,
+            ),
+            BoxEdges {
+                left: 100,
+                top: 80,
+                right: 1920,
+                bottom: 1080,
+            }
+        );
+        assert_eq!(
+            clamp_resize_edges(
+                "nw",
+                BoxEdges {
+                    left: -80,
+                    top: -40,
+                    right: 200,
+                    bottom: 160,
+                },
+                screen,
+            ),
+            BoxEdges {
+                left: 0,
+                top: 0,
+                right: 200,
+                bottom: 160,
+            }
+        );
+        assert_eq!(
+            clamp_resize_edges(
+                "e",
+                BoxEdges {
+                    left: 100,
+                    top: 80,
+                    right: 3000,
+                    bottom: 160,
+                },
+                screen,
+            ),
+            BoxEdges {
+                left: 100,
+                top: 80,
+                right: 1920,
+                bottom: 160,
+            }
+        );
     }
 }

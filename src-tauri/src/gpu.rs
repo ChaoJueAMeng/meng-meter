@@ -35,6 +35,7 @@ pub fn sample_now() -> Option<f64> {
 #[cfg(windows)]
 mod platform {
     use super::GpuInfo;
+    use crate::winutil;
     use std::collections::HashMap;
     use std::ffi::c_void;
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -54,17 +55,23 @@ mod platform {
     const ADAPTER_TTL: Duration = Duration::from_secs(30);
     const POLL_INTERVAL: Duration = Duration::from_secs(1);
     const SAMPLE_TTL: Duration = Duration::from_millis(900);
+    const MAX_CONSECUTIVE_MISSES: u8 = 5;
 
     static CACHE: Mutex<Vec<GpuSample>> = Mutex::new(Vec::new());
     static PREFER: Mutex<String> = Mutex::new(String::new());
-    static READY: AtomicBool = AtomicBool::new(false);
     static ACTIVE: AtomicBool = AtomicBool::new(false);
     static SELECTED_BITS: AtomicU64 = AtomicU64::new(f64::NAN.to_bits());
     static SESSION: OnceLock<Mutex<Session>> = OnceLock::new();
     static WAKE: OnceLock<Wake> = OnceLock::new();
+    static READY: OnceLock<ReadySignal> = OnceLock::new();
 
     struct Wake {
         lock: Mutex<()>,
+        cv: Condvar,
+    }
+
+    struct ReadySignal {
+        done: Mutex<bool>,
         cv: Condvar,
     }
 
@@ -73,6 +80,22 @@ mod platform {
             lock: Mutex::new(()),
             cv: Condvar::new(),
         })
+    }
+
+    fn ready() -> &'static ReadySignal {
+        READY.get_or_init(|| ReadySignal {
+            done: Mutex::new(false),
+            cv: Condvar::new(),
+        })
+    }
+
+    fn mark_ready() {
+        let sig = ready();
+        let mut done = winutil::lock_unpoison(&sig.done);
+        if !*done {
+            *done = true;
+            sig.cv.notify_all();
+        }
     }
 
     fn session() -> &'static Mutex<Session> {
@@ -127,7 +150,7 @@ mod platform {
                         if let Ok(mut cache) = CACHE.lock() {
                             *cache = gpus;
                         }
-                        READY.store(true, Ordering::Release);
+                        mark_ready();
                     }
 
                     let w = wake();
@@ -164,11 +187,12 @@ mod platform {
     }
 
     pub fn list() -> Vec<GpuInfo> {
-        for _ in 0..40 {
-            if READY.load(Ordering::Acquire) {
-                break;
-            }
-            thread::sleep(Duration::from_millis(25));
+        let sig = ready();
+        let guard = winutil::lock_unpoison(&sig.done);
+        if !*guard {
+            let _ = sig
+                .cv
+                .wait_timeout_while(guard, Duration::from_secs(1), |done| !*done);
         }
         if !ACTIVE.load(Ordering::Acquire) {
             let mut sess = session()
@@ -230,7 +254,7 @@ mod platform {
         if let Ok(mut cache) = CACHE.lock() {
             *cache = gpus;
         }
-        READY.store(true, Ordering::Release);
+        mark_ready();
         selected
     }
 
@@ -254,9 +278,11 @@ mod platform {
         nv: Option<Nvml>,
         nv_devices: Vec<(*mut c_void, (u32, u32, u32))>,
         nv_retry: Option<Instant>,
+        nv_misses: u8,
         adl: Option<Adl>,
         adl_adapters: Vec<(i32, (u32, u32, u32))>,
         adl_retry: Option<Instant>,
+        adl_misses: u8,
     }
 
     // SAFETY: Session is only ever accessed while holding its Mutex; raw NVML/ADL
@@ -304,7 +330,20 @@ mod platform {
                     if refreshed || opened || self.nv_devices.is_empty() {
                         self.nv_devices = discover_nv_devices(nv);
                     }
+                    let before = temps.len();
                     read_nv_cached(nv, &self.nv_devices, &mut temps);
+                    if temps.len() > before {
+                        self.nv_misses = 0;
+                    } else {
+                        self.nv_misses = self.nv_misses.saturating_add(1);
+                        if self.nv_misses >= MAX_CONSECUTIVE_MISSES {
+                            // Reinitialize NVML after repeated read failures (e.g. TDR/eGPU reset).
+                            self.nv_devices.clear();
+                            self.nv = None;
+                            self.nv_retry = Some(Instant::now());
+                            self.nv_misses = 0;
+                        }
+                    }
                 }
             }
             if has_amd {
@@ -313,7 +352,17 @@ mod platform {
                     if refreshed || opened || self.adl_adapters.is_empty() {
                         self.adl_adapters = discover_adl_adapters(adl);
                     }
+                    let before = temps.len();
                     read_adl_cached(adl, &self.adl_adapters, &mut temps);
+                    if temps.len() > before {
+                        self.adl_misses = 0;
+                    } else {
+                        self.adl_misses = self.adl_misses.saturating_add(1);
+                        if self.adl_misses >= MAX_CONSECUTIVE_MISSES {
+                            self.adl_adapters.clear();
+                            self.adl_misses = 0;
+                        }
+                    }
                 }
             }
             self.sampled_at = Some(Instant::now());
@@ -514,10 +563,7 @@ mod platform {
     fn kmt_api() -> Option<&'static KmtApi> {
         static API: OnceLock<Option<KmtApi>> = OnceLock::new();
         API.get_or_init(|| unsafe {
-            let lib = LoadLibraryW(wide("gdi32.dll").as_ptr());
-            if lib == 0 {
-                return None;
-            }
+            let lib = winutil::load_system_dll("gdi32.dll")?;
             Some(KmtApi {
                 open: load_fn(lib, b"D3DKMTOpenAdapterFromLuid\0")?,
                 query: load_fn(lib, b"D3DKMTQueryAdapterInfo\0")?,
@@ -600,13 +646,15 @@ mod platform {
     }
 
     fn load_nvml() -> Option<isize> {
-        for path in [
-            "nvml.dll",
-            r"C:\Windows\System32\nvml.dll",
-            r"C:\Program Files\NVIDIA Corporation\NVSMI\nvml.dll",
-        ] {
-            let lib = unsafe { LoadLibraryW(wide(path).as_ptr()) };
-            if lib != 0 {
+        if let Some(lib) = winutil::load_system_dll("nvml.dll") {
+            return Some(lib);
+        }
+        if let Some(pf) = winutil::program_files_dir() {
+            let nvsmi = pf
+                .join("NVIDIA Corporation")
+                .join("NVSMI")
+                .join("nvml.dll");
+            if let Some(lib) = winutil::load_dll_path(&nvsmi) {
                 return Some(lib);
             }
         }
@@ -730,13 +778,7 @@ mod platform {
     }
 
     fn load_adl() -> Option<isize> {
-        for path in ["atiadlxx.dll", r"C:\Windows\System32\atiadlxx.dll"] {
-            let lib = unsafe { LoadLibraryW(wide(path).as_ptr()) };
-            if lib != 0 {
-                return Some(lib);
-            }
-        }
-        None
+        winutil::load_system_dll("atiadlxx.dll")
     }
 
     unsafe extern "system" fn adl_alloc(size: i32) -> *mut c_void {
@@ -872,10 +914,6 @@ mod platform {
     fn utf16_fixed(buf: &[u16]) -> String {
         let end = buf.iter().position(|unit| *unit == 0).unwrap_or(buf.len());
         String::from_utf16_lossy(&buf[..end]).trim().to_string()
-    }
-
-    fn wide(text: &str) -> Vec<u16> {
-        text.encode_utf16().chain(std::iter::once(0)).collect()
     }
 
     unsafe fn load_fn<T: Copy>(lib: isize, name: &[u8]) -> Option<T> {
@@ -1037,7 +1075,6 @@ mod platform {
 
     #[link(name = "kernel32")]
     extern "system" {
-        fn LoadLibraryW(name: *const u16) -> isize;
         fn GetProcAddress(module: isize, name: *const u8) -> *mut ();
         fn FreeLibrary(module: isize) -> i32;
         fn GetProcessHeap() -> isize;

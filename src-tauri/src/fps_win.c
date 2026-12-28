@@ -35,8 +35,13 @@
 #define DXGKRNL_OPCODE_START 1
 #define DXGKRNL_KEYWORD_PRESENT 0x0000040000000000ULL
 #define UM_TTL_QPC_SECS 2
+#define NAME_VERIFY_QPC_SECS 1
+#define NAME_TTL_QPC_SECS 15
 #define UM_CACHE 128
 #define NAME_CACHE 256
+#define FPS_RC_OK 0
+#define FPS_RC_ERR 1
+#define FPS_RC_ACCESS_DENIED 2
 
 static const GUID DXGI_GUID = {
     0xCA11C036, 0x0102, 0x4A2D, {0xA6, 0xAD, 0xF0, 0x3C, 0xFE, 0xD5, 0xD3, 0xC9}};
@@ -47,6 +52,7 @@ static const GUID DXGKRNL_GUID = {
 
 static volatile LONG64 g_session;
 static volatile LONG g_stopping;
+static volatile LONG g_name_gen = 1;
 static void (*g_ready)(void *);
 static void (*g_present)(uint32_t, uint64_t, int64_t, void *);
 static void *g_user;
@@ -60,6 +66,9 @@ struct UmSlot {
 struct NameSlot {
     uint32_t pid;
     int ignored;
+    LONG gen;
+    uint64_t created_ft;
+    int64_t verified_qpc;
 };
 
 typedef struct {
@@ -104,6 +113,14 @@ static NtQueryInfoProcFn get_nt_query_info(void) {
     return fn;
 }
 
+static uint64_t proc_creation_time(HANDLE proc) {
+    FILETIME created, exit_t, kernel_t, user_t;
+    if (!GetProcessTimes(proc, &created, &exit_t, &kernel_t, &user_t)) {
+        return 0;
+    }
+    return ((uint64_t)created.dwHighDateTime << 32) | (uint64_t)created.dwLowDateTime;
+}
+
 static void enable_debug_privilege(void) {
     HANDLE tok = NULL;
     TOKEN_PRIVILEGES tp;
@@ -123,6 +140,10 @@ static void enable_debug_privilege(void) {
     CloseHandle(tok);
 }
 
+void fps_invalidate_pid_cache(void) {
+    InterlockedIncrement(&g_name_gen);
+}
+
 static void mark_usermode(uint32_t pid, int64_t qpc) {
     struct UmSlot *slot = &g_um[pid_hash(pid) & (UM_CACHE - 1)];
     slot->pid = pid;
@@ -137,7 +158,7 @@ static int recently_usermode(uint32_t pid, int64_t qpc) {
     return qpc - slot->qpc < UM_TTL_QPC_SECS * g_freq;
 }
 
-static int skip_pid(uint32_t pid) {
+static int skip_pid(uint32_t pid, int64_t qpc) {
     static const wchar_t *kSkip[] = {
         L"dwm.exe",
         L"csrss.exe",
@@ -155,39 +176,65 @@ static int skip_pid(uint32_t pid) {
     const WCHAR *base;
     int i;
     int ignored = 0;
+    uint64_t created_ft = 0;
+    LONG gen = InterlockedCompareExchange(&g_name_gen, 0, 0);
     struct NameSlot *slot = &g_names[pid_hash(pid) & (NAME_CACHE - 1)];
 
     if (pid == 0 || pid == 0xFFFFFFFFu) {
         return 1;
     }
-    if (slot->pid == pid) {
-        return slot->ignored;
-    }
-    if (fps_is_self_tree(pid)) {
-        ignored = 1;
-    } else {
-        proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
-        if (proc) {
-            if (QueryFullProcessImageNameW(proc, 0, path, &n)) {
-                base = wcsrchr(path, L'\\');
-                base = base ? base + 1 : path;
-                for (i = 0; kSkip[i]; i++) {
-                    if (_wcsicmp(base, kSkip[i]) == 0) {
-                        ignored = 1;
-                        break;
-                    }
+    if (slot->pid == pid && slot->gen == gen && g_freq > 0) {
+        int64_t age = qpc - slot->verified_qpc;
+        if (age >= 0 && age < NAME_VERIFY_QPC_SECS * g_freq) {
+            return slot->ignored;
+        }
+        /* Re-verify creation time once per second to catch PID reuse without re-walking parent chains. */
+        if (slot->created_ft != 0 && age >= 0 && age < NAME_TTL_QPC_SECS * g_freq) {
+            proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+            if (proc) {
+                uint64_t cur_ft = proc_creation_time(proc);
+                CloseHandle(proc);
+                if (cur_ft != 0 && cur_ft == slot->created_ft) {
+                    slot->verified_qpc = qpc;
+                    return slot->ignored;
                 }
             }
-            CloseHandle(proc);
         }
     }
+
+    proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (proc) {
+        created_ft = proc_creation_time(proc);
+    }
+
+    if (fps_is_self_tree(pid)) {
+        ignored = 1;
+    } else if (proc) {
+        if (QueryFullProcessImageNameW(proc, 0, path, &n)) {
+            base = wcsrchr(path, L'\\');
+            base = base ? base + 1 : path;
+            for (i = 0; kSkip[i]; i++) {
+                if (_wcsicmp(base, kSkip[i]) == 0) {
+                    ignored = 1;
+                    break;
+                }
+            }
+        }
+    }
+    if (proc) {
+        CloseHandle(proc);
+    }
+
     slot->pid = pid;
     slot->ignored = ignored;
+    slot->gen = gen;
+    slot->created_ft = created_ft;
+    slot->verified_qpc = qpc;
     return ignored;
 }
 
 static void emit_present(uint32_t pid, uint64_t swap, int64_t qpc) {
-    if (!g_present || skip_pid(pid) || qpc <= 0) {
+    if (!g_present || qpc <= 0 || skip_pid(pid, qpc)) {
         return;
     }
     g_present(pid, swap, qpc, g_user);
@@ -435,8 +482,121 @@ int fps_is_self_tree(uint32_t pid) {
     return is_self_tree_snapshot(us, pid);
 }
 
+static int is_explorer_process(uint32_t pid) {
+    WCHAR path[MAX_PATH];
+    DWORD n = MAX_PATH;
+    const WCHAR *base;
+    HANDLE proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    int matched = 0;
+
+    if (!proc) {
+        return 0;
+    }
+    if (QueryFullProcessImageNameW(proc, 0, path, &n)) {
+        base = wcsrchr(path, L'\\');
+        base = base ? base + 1 : path;
+        if (_wcsicmp(base, L"explorer.exe") == 0) {
+            matched = 1;
+        }
+    }
+    CloseHandle(proc);
+    return matched;
+}
+
+struct UwpSearch {
+    DWORD host_pid;
+    DWORD child_pid;
+};
+
+static BOOL CALLBACK find_uwp_child(HWND hwnd, LPARAM lparam) {
+    struct UwpSearch *s = (struct UwpSearch *)lparam;
+    DWORD pid = 0;
+    GetWindowThreadProcessId(hwnd, &pid);
+    if (pid != 0 && pid != s->host_pid && !fps_is_self_tree(pid)) {
+        s->child_pid = pid;
+        return FALSE;
+    }
+    return TRUE;
+}
+
+/* Returns the PID of the active external foreground app, or 0 if focus is currently
+   on Meng meter's own process tree or transient taskbar/tray shell chrome so callers
+   keep tracking the previous external app instead of dropping FPS to 0. */
+uint32_t fps_foreground_pid(void) {
+    HWND fg = GetForegroundWindow();
+    WCHAR cls[96];
+    DWORD pid = 0;
+
+    if (!fg) {
+        return 0;
+    }
+    cls[0] = 0;
+    GetClassNameW(fg, cls, (int)(sizeof(cls) / sizeof(cls[0])));
+    if (_wcsicmp(cls, L"Shell_TrayWnd") == 0 ||
+        _wcsicmp(cls, L"Shell_SecondaryTrayWnd") == 0 ||
+        _wcsicmp(cls, L"NotifyIconOverflowWindow") == 0 ||
+        _wcsicmp(cls, L"TaskListThumbnailWnd") == 0 ||
+        _wcsicmp(cls, L"TopLevelWindowForOverflowXamlIsland") == 0 ||
+        _wcsicmp(cls, L"XamlExplorerHostIslandWindow") == 0 ||
+        _wcsicmp(cls, L"ForegroundStaging") == 0) {
+        return 0;
+    }
+
+    GetWindowThreadProcessId(fg, &pid);
+    if (pid == 0 || fps_is_self_tree(pid)) {
+        return 0;
+    }
+
+    if (_wcsicmp(cls, L"ApplicationFrameWindow") == 0) {
+        struct UwpSearch search;
+        search.host_pid = pid;
+        search.child_pid = 0;
+        EnumChildWindows(fg, find_uwp_child, (LPARAM)&search);
+        if (search.child_pid != 0) {
+            return (uint32_t)search.child_pid;
+        }
+    }
+    return (uint32_t)pid;
+}
+
+int fps_is_same_or_descendant(uint32_t pid, uint32_t ancestor_pid) {
+    NtQueryInfoProcFn query_fn;
+    DWORD cur;
+    int step;
+
+    if (pid == 0 || ancestor_pid == 0) {
+        return 0;
+    }
+    if (pid == ancestor_pid) {
+        return 1;
+    }
+    /* Never treat user apps launched from Explorer as Explorer's own rendering children. */
+    if (is_explorer_process(ancestor_pid)) {
+        return 0;
+    }
+    query_fn = get_nt_query_info();
+    if (!query_fn) {
+        return 0;
+    }
+    cur = pid;
+    for (step = 0; step < 8; step++) {
+        DWORD parent = 0;
+        if (!parent_pid_direct(query_fn, cur, &parent)) {
+            return 0;
+        }
+        if (parent == 0 || parent == cur) {
+            return 0;
+        }
+        if (parent == ancestor_pid) {
+            return 1;
+        }
+        cur = parent;
+    }
+    return 0;
+}
+
 void fps_stop(void) {
-    BYTE raw[sizeof(EVENT_TRACE_PROPERTIES) + 512];
+    BYTE raw[sizeof(EVENT_TRACE_PROPERTIES) + 1024];
     EVENT_TRACE_PROPERTIES *props = (EVENT_TRACE_PROPERTIES *)raw;
     TRACEHANDLE session;
 
@@ -452,7 +612,7 @@ void fps_stop(void) {
 }
 
 void fps_flush(void) {
-    BYTE raw[sizeof(EVENT_TRACE_PROPERTIES) + 512];
+    BYTE raw[sizeof(EVENT_TRACE_PROPERTIES) + 1024];
     EVENT_TRACE_PROPERTIES *props = (EVENT_TRACE_PROPERTIES *)raw;
     TRACEHANDLE session = (TRACEHANDLE)InterlockedCompareExchange64(&g_session, 0, 0);
 
@@ -467,14 +627,13 @@ void fps_flush(void) {
 
 int fps_run(void (*on_ready)(void *), void (*on_present)(uint32_t, uint64_t, int64_t, void *),
             void *user) {
-    ULONG name_bytes = (ULONG)((wcslen(SESSION_NAME) + 1) * sizeof(wchar_t));
-    ULONG buf_size = sizeof(EVENT_TRACE_PROPERTIES) + name_bytes;
+    ULONG buf_size = sizeof(EVENT_TRACE_PROPERTIES) + 1024;
     EVENT_TRACE_PROPERTIES *props;
     TRACEHANDLE session = 0;
     TRACEHANDLE trace;
     EVENT_TRACE_LOGFILEW log;
     ULONG status;
-    int rc = 1;
+    int rc = FPS_RC_ERR;
     LARGE_INTEGER freq;
     static const USHORT kDxgiIds[] = {DXGI_PRESENT_START, DXGI_MPO_PRESENT_START};
     static const USHORT kD3d9Ids[] = {D3D9_PRESENT_START};
@@ -492,7 +651,7 @@ int fps_run(void (*on_ready)(void *), void (*on_present)(uint32_t, uint64_t, int
 
     props = (EVENT_TRACE_PROPERTIES *)calloc(1, buf_size);
     if (!props) {
-        return 1;
+        return FPS_RC_ERR;
     }
     fill_props(props, buf_size);
     ControlTraceW(0, SESSION_NAME, props, EVENT_TRACE_CONTROL_STOP);
@@ -500,18 +659,18 @@ int fps_run(void (*on_ready)(void *), void (*on_present)(uint32_t, uint64_t, int
 
     if (InterlockedCompareExchange(&g_stopping, 0, 0)) {
         free(props);
-        return 1;
+        return FPS_RC_OK;
     }
     status = StartTraceW(&session, SESSION_NAME, props);
     if (status != ERROR_SUCCESS) {
         free(props);
-        return 1;
+        return status == ERROR_ACCESS_DENIED ? FPS_RC_ACCESS_DENIED : FPS_RC_ERR;
     }
     InterlockedExchange64(&g_session, (LONG64)session);
     if (InterlockedCompareExchange(&g_stopping, 0, 0)) {
         fps_stop();
         free(props);
-        return 1;
+        return FPS_RC_OK;
     }
 
     status = enable_with_ids(session, &DXGI_GUID, 0, kDxgiIds, 2);
@@ -527,10 +686,6 @@ int fps_run(void (*on_ready)(void *), void (*on_present)(uint32_t, uint64_t, int
     EnableTraceEx2(session, &DXGKRNL_GUID, EVENT_CONTROL_CODE_ENABLE_PROVIDER, TRACE_LEVEL_INFORMATION,
                    DXGKRNL_KEYWORD_PRESENT, 0, 0, NULL);
 
-    if (g_ready) {
-        g_ready(user);
-    }
-
     ZeroMemory(&log, sizeof(log));
     log.LoggerName = (LPWSTR)SESSION_NAME;
     log.ProcessTraceMode =
@@ -538,13 +693,19 @@ int fps_run(void (*on_ready)(void *), void (*on_present)(uint32_t, uint64_t, int
     log.EventRecordCallback = on_event;
     trace = OpenTraceW(&log);
     if (trace == INVALID_PROCESSTRACE_HANDLE) {
+        DWORD err = GetLastError();
         fps_stop();
         free(props);
-        return 1;
+        return err == ERROR_ACCESS_DENIED ? FPS_RC_ACCESS_DENIED : FPS_RC_ERR;
     }
     if (!InterlockedCompareExchange(&g_stopping, 0, 0)) {
+        if (g_ready) {
+            g_ready(user);
+        }
         ProcessTrace(&trace, 1, NULL, NULL);
-        rc = 0;
+        rc = FPS_RC_OK;
+    } else {
+        rc = FPS_RC_OK;
     }
     CloseTrace(trace);
     fps_stop();

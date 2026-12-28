@@ -92,19 +92,16 @@ pub fn load(app: &AppHandle) -> Settings {
 
 pub fn save(app: &AppHandle, settings: &Settings) -> Result<(), String> {
     let path = path(app).ok_or("无法定位配置目录")?;
-    if let Some(dir) = path.parent() {
-        fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-    }
     let bytes = serde_json::to_vec_pretty(settings).map_err(|e| e.to_string())?;
-    fs::write(path, bytes).map_err(|e| e.to_string())
+    crate::winutil::atomic_write(&path, &bytes)
 }
 
 pub fn apply(app: &AppHandle, prev: Option<&Settings>, settings: &Settings) {
-    if prev.is_none_or(|p| p.autostart != settings.autostart) {
+    if prev.is_none() {
         let _ = set_autostart(settings.autostart);
     }
     if prev.is_none_or(|p| p.floating != settings.floating) {
-        crate::apply_floating(app, settings.floating);
+        crate::ball::apply_floating(app, settings.floating);
     }
     if prev.is_none_or(|p| p.gpu_id != settings.gpu_id) {
         crate::gpu::set_prefer(settings.gpu_id.clone());
@@ -142,6 +139,8 @@ pub fn set_autostart(enable: bool) -> Result<(), String> {
 
 #[cfg(windows)]
 mod autostart {
+    use crate::winutil::wide;
+
     const HKEY_CURRENT_USER: isize = 0x8000_0001u32 as i32 as isize;
     const KEY_SET_VALUE: u32 = 0x0002;
     const REG_OPTION_NON_VOLATILE: u32 = 0;
@@ -149,10 +148,6 @@ mod autostart {
     const ERROR_FILE_NOT_FOUND: i32 = 2;
     const VALUE_NAME: &str = "MengMeter";
     const SUBKEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
-
-    fn wide(text: &str) -> Vec<u16> {
-        text.encode_utf16().chain(std::iter::once(0)).collect()
-    }
 
     pub fn set_enabled(enable: bool) -> Result<(), String> {
         unsafe {
