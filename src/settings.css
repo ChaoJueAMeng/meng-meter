@@ -63,6 +63,15 @@ h1 {
   font-size: 17px;
   font-weight: 750;
   letter-spacing: 0.01em;
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+}
+
+.ver {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--muted);
 }
 
 #kicker {
@@ -174,6 +183,10 @@ label.row {
   overflow-wrap: break-word;
 }
 
+.copy small.is-warn {
+  color: #b45309;
+}
+
 .switch {
   appearance: none;
   width: 40px;
@@ -217,7 +230,8 @@ select:focus-visible,
   outline-offset: 2px;
 }
 
-.row.is-disabled {
+.row.is-disabled,
+.chips.is-disabled {
   opacity: 0.45;
   pointer-events: none;
 }
@@ -338,9 +352,30 @@ button:disabled {
   filter: none;
 }
 
-.log-actions {
+.card-actions {
   border-top: 1px solid var(--line);
   padding: 10px 14px 12px;
+}
+
+.status {
+  margin: 0;
+  padding: 8px 12px;
+  border-radius: 10px;
+  font-size: 12px;
+  line-height: 1.4;
+  flex: 0 0 auto;
+}
+
+.status.is-error {
+  background: rgba(239, 68, 68, 0.12);
+  color: #b91c1c;
+  border: 1px solid rgba(239, 68, 68, 0.25);
+}
+
+.status.is-ok {
+  background: rgba(34, 197, 94, 0.12);
+  color: #15803d;
+  border: 1px solid rgba(34, 197, 94, 0.25);
 }
 
 button.text-btn {

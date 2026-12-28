@@ -11,7 +11,7 @@
       <header>
         <img class="logo" src="logo.png" alt="" />
         <div>
-          <h1>Meng meter</h1>
+          <h1>Meng meter <span class="ver">v0.4.3</span></h1>
           <p id="kicker">第一次打开，选择要启用的功能</p>
         </div>
       </header>
@@ -52,7 +52,7 @@
             <label class="row sub" id="fpsRow">
               <span class="copy">
                 <strong>显示 FPS</strong>
-                <small>出现在悬浮球中间</small>
+                <small id="fpsHint">出现在悬浮球中间</small>
               </span>
               <input class="switch" type="checkbox" id="showFps" checked />
             </label>
@@ -86,7 +86,7 @@
               </span>
               <input class="switch" type="checkbox" id="overlayVisible" checked />
             </label>
-            <div class="chips" role="group" aria-label="悬浮组件">
+            <div class="chips" id="overlayChips" role="group" aria-label="悬浮组件">
               <label class="chip" title="在桌面上单独显示 CPU 温度">
                 <input type="checkbox" id="overlayCpu" />
                 <span>CPU</span>
@@ -100,13 +100,16 @@
                 <span>FPS</span>
               </label>
             </div>
-            <label class="row">
+            <label class="row" id="overlayLockRow">
               <span class="copy">
                 <strong>锁定布局</strong>
                 <small>锁定后不能移动、缩放或改外观</small>
               </span>
               <input class="switch" type="checkbox" id="overlayLocked" checked />
             </label>
+            <div class="card-actions">
+              <button id="resetLayout" class="text-btn" type="button">重置悬浮球与组件位置</button>
+            </div>
           </div>
         </section>
 
@@ -132,12 +135,14 @@
                 <option value="0">永久</option>
               </select>
             </div>
-            <div class="log-actions">
+            <div class="card-actions">
               <button id="openLogDir" class="text-btn" type="button">打开日志文件夹</button>
             </div>
           </div>
         </section>
       </div>
+
+      <p id="status" class="status" role="status" aria-live="polite" hidden></p>
 
       <footer>
         <button id="done" type="button">开始使用</button>

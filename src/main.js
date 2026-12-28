@@ -45,73 +45,6 @@ function setMode(mode) {
   document.documentElement.dataset.mode = value;
 }
 
-function render(stats) {
-  const percent = Math.max(0, Math.min(100, stats.memPercent ?? 0));
-  const color = colorFor(percent);
-  document.documentElement.style.setProperty("--accent", color);
-  document.documentElement.dataset.mem = percent < 50 ? "low" : "high";
-
-  const percentEl = document.getElementById("percent");
-  const ring = document.getElementById("ring");
-  const fill = document.getElementById("bar-fill");
-  percentEl.textContent = `${Math.round(percent)}%`;
-  ring.style.strokeDasharray = `${RING_C}`;
-  ring.style.strokeDashoffset = `${RING_C * (1 - percent / 100)}`;
-  fill.style.height = `${percent}%`;
-
-  const up = formatSpeed(stats.upBps);
-  const down = formatSpeed(stats.downBps);
-  document.querySelectorAll("[data-speed='up']").forEach((el) => {
-    el.textContent = up;
-  });
-  document.querySelectorAll("[data-speed='down']").forEach((el) => {
-    el.textContent = down;
-  });
-  renderFps(stats.fps);
-  renderTemp(stats.cpuC);
-}
-
-function renderFps(fps) {
-  const label = document.getElementById("fps-value");
-  if (fps == null || !Number.isFinite(Number(fps))) {
-    label.textContent = "--";
-    document.documentElement.style.setProperty("--fps", "#a8a29e");
-    return;
-  }
-  const shown = Math.round(Math.max(0, Number(fps)));
-  document.documentElement.style.setProperty("--fps", colorForFps(shown));
-  label.textContent = `${shown}`;
-}
-
-function renderTemp(celsius) {
-  const ring = document.getElementById("temp-ring");
-  const label = document.getElementById("temp");
-  ring.style.strokeDasharray = `${RING_C}`;
-  if (celsius == null || !Number.isFinite(Number(celsius))) {
-    label.textContent = "--";
-    label.style.fontSize = "";
-    document.documentElement.style.setProperty("--temp", "#a8a29e");
-    ring.style.strokeDashoffset = `${RING_C}`;
-    return;
-  }
-  const value = Number(celsius);
-  const shown = Math.round(value);
-  document.documentElement.style.setProperty("--temp", colorForTemp(shown));
-  label.style.fontSize = Math.abs(shown) >= 100 ? "12px" : "";
-  label.textContent = `${shown}°C`;
-  const ratio = Math.max(0, Math.min(100, value)) / 100;
-  ring.style.strokeDashoffset = `${RING_C * (1 - ratio)}`;
-}
-
-async function pollStats(invoke) {
-  try {
-    const stats = await invoke("get_stats");
-    render(stats);
-  } catch (err) {
-    console.error(err);
-  }
-}
-
 async function boot() {
   while (!api()) {
     await new Promise((r) => setTimeout(r, 20));
@@ -120,31 +53,142 @@ async function boot() {
   const { invoke } = api().core;
   const { listen } = api().event;
 
-  let pollTimer = 0;
-  let floatingEventSeen = false;
-  function setPolling(active) {
-    if (active) {
-      if (pollTimer) return;
-      pollStats(invoke);
-      pollTimer = setInterval(() => pollStats(invoke), 1000);
-    } else if (pollTimer) {
-      clearInterval(pollTimer);
-      pollTimer = 0;
+  const root = document.documentElement;
+  const percentEl = document.getElementById("percent");
+  const ringEl = document.getElementById("ring");
+  const barFillEl = document.getElementById("bar-fill");
+  const upEls = [...document.querySelectorAll("[data-speed='up']")];
+  const downEls = [...document.querySelectorAll("[data-speed='down']")];
+  const fpsEl = document.getElementById("fps-value");
+  const tempRingEl = document.getElementById("temp-ring");
+  const tempEl = document.getElementById("temp");
+
+  ringEl.style.strokeDasharray = `${RING_C}`;
+  tempRingEl.style.strokeDasharray = `${RING_C}`;
+
+  const last = {
+    accent: "",
+    memBand: "",
+    memText: "",
+    memOffset: "",
+    barHeight: "",
+    up: "",
+    down: "",
+    fpsText: "",
+    fpsColor: "",
+    tempText: "",
+    tempColor: "",
+    tempFont: "",
+    tempOffset: "",
+  };
+
+  function renderFps(fps) {
+    let text = "--";
+    let color = "#a8a29e";
+    if (fps != null && Number.isFinite(Number(fps))) {
+      const shown = Math.round(Math.max(0, Number(fps)));
+      text = `${shown}`;
+      color = colorForFps(shown);
     }
+    if (color !== last.fpsColor) {
+      root.style.setProperty("--fps", color);
+      last.fpsColor = color;
+    }
+    if (text !== last.fpsText) {
+      fpsEl.textContent = text;
+      last.fpsText = text;
+    }
+  }
+
+  function renderTemp(celsius) {
+    let text = "--";
+    let color = "#a8a29e";
+    let font = "";
+    let offset = `${RING_C}`;
+    if (celsius != null && Number.isFinite(Number(celsius))) {
+      const value = Number(celsius);
+      const shown = Math.round(value);
+      text = `${shown}℃`;
+      color = colorForTemp(shown);
+      font = Math.abs(shown) >= 100 ? "12px" : "";
+      const ratio = Math.max(0, Math.min(100, value)) / 100;
+      offset = `${RING_C * (1 - ratio)}`;
+    }
+    if (color !== last.tempColor) {
+      root.style.setProperty("--temp", color);
+      last.tempColor = color;
+    }
+    if (font !== last.tempFont) {
+      tempEl.style.fontSize = font;
+      last.tempFont = font;
+    }
+    if (text !== last.tempText) {
+      tempEl.textContent = text;
+      last.tempText = text;
+    }
+    if (offset !== last.tempOffset) {
+      tempRingEl.style.strokeDashoffset = offset;
+      last.tempOffset = offset;
+    }
+  }
+
+  function render(stats) {
+    if (!stats) return;
+    const percent = Math.max(0, Math.min(100, stats.memPercent ?? 0));
+    const color = colorFor(percent);
+    const memBand = percent < 50 ? "low" : "high";
+    const memText = `${Math.round(percent)}%`;
+    const memOffset = `${RING_C * (1 - percent / 100)}`;
+    const barHeight = `${percent}%`;
+
+    if (color !== last.accent) {
+      root.style.setProperty("--accent", color);
+      last.accent = color;
+    }
+    if (memBand !== last.memBand) {
+      root.dataset.mem = memBand;
+      last.memBand = memBand;
+    }
+    if (memText !== last.memText) {
+      percentEl.textContent = memText;
+      last.memText = memText;
+    }
+    if (memOffset !== last.memOffset) {
+      ringEl.style.strokeDashoffset = memOffset;
+      last.memOffset = memOffset;
+    }
+    if (barHeight !== last.barHeight) {
+      barFillEl.style.height = barHeight;
+      last.barHeight = barHeight;
+    }
+
+    if (stats.partial) {
+      return;
+    }
+
+    const up = formatSpeed(stats.upBps);
+    if (up !== last.up) {
+      for (const el of upEls) el.textContent = up;
+      last.up = up;
+    }
+    const down = formatSpeed(stats.downBps);
+    if (down !== last.down) {
+      for (const el of downEls) el.textContent = down;
+      last.down = down;
+    }
+    renderFps(stats.fps);
+    renderTemp(stats.cpuC);
   }
 
   await listen("mode", (event) => setMode(event.payload));
   await listen("fps-display", (event) => setFpsDisplay(Boolean(event.payload)));
-  await listen("floating-visible", (event) => {
-    floatingEventSeen = true;
-    setPolling(Boolean(event.payload));
-  });
-  let floatingVisible = true;
+  await listen("stats", (event) => render(event.payload));
+
   try {
     setMode(await invoke("get_mode"));
     const settings = await invoke("get_settings");
     setFpsDisplay(settings.showFps !== false);
-    floatingVisible = settings.floating !== false;
+    render(await invoke("get_stats"));
   } catch (err) {
     console.error(err);
   }
@@ -162,10 +206,6 @@ async function boot() {
     event.preventDefault();
     invoke("open_ball_menu").catch((err) => console.error(err));
   });
-
-  if (!floatingEventSeen) {
-    setPolling(floatingVisible);
-  }
 }
 
 boot();
