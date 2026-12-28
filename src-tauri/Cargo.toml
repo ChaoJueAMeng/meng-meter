@@ -7,7 +7,7 @@ edition = "2021"
 
 [lib]
 name = "meng_meter_lib"
-crate-type = ["staticlib", "cdylib", "rlib"]
+crate-type = ["rlib"]
 
 [build-dependencies]
 cc = "1"

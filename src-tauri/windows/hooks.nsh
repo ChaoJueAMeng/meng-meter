@@ -4,4 +4,5 @@
 
 !macro NSIS_HOOK_PREUNINSTALL
   Delete "$DESKTOP\${PRODUCTNAME}.lnk"
+  DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "MengMeter"
 !macroend
